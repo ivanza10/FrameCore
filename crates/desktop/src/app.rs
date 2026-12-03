@@ -1,12 +1,13 @@
-use crate::{booster, capture, catalog, hardware, watch};
+use crate::{background, booster, capture, catalog, hardware, tray, watch};
 use eframe::egui::{
     self, Color32, ComboBox, Context, Frame, Label, Pos2, RichText, ScrollArea, Sense, Shape,
     Stroke, TextEdit, Ui, Vec2, ViewportBuilder, ViewportCommand, Visuals,
 };
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -17,6 +18,80 @@ use std::{
 const ACCENT: Color32 = Color32::from_rgb(96, 171, 243);
 
 pub fn run() -> eframe::Result {
+    let hidden_start = std::env::args_os().any(|arg| arg == background::START_IN_TRAY);
+    let (instance, startup_error) = match background::Instance::acquire(!hidden_start) {
+        Ok(Some(instance)) => (Some(instance), None),
+        Ok(None) => return Ok(()),
+        Err(err) => (
+            None,
+            Some(format!("Проверка второго экземпляра недоступна: {err}")),
+        ),
+    };
+    let (sender, events) = mpsc::channel();
+    let wake = Arc::new(OnceLock::<Context>::new());
+    let make_notifier = || {
+        let (sender, wake) = (sender.clone(), Arc::clone(&wake));
+        move |event| {
+            let delivered = sender.send(event).is_ok();
+            if delivered && let Some(ctx) = wake.get() {
+                ctx.request_repaint();
+            }
+            delivered
+        }
+    };
+    let notify = make_notifier();
+    let tray = tray::Tray::new(move |action| {
+        notify(Event::Tray(action));
+    })
+    .map_err(|err| err.to_string());
+    let activation_error = instance.as_ref().and_then(|instance| {
+        let notify = make_notifier();
+        instance
+            .listen(move || notify(Event::Tray(tray::Action::Open)))
+            .err()
+            .map(|err| format!("Повторный запуск не сможет открыть текущее окно: {err}"))
+    });
+
+    let (watch_targets, targets) = mpsc::channel();
+    let notify = make_notifier();
+    thread::spawn(move || {
+        watch::watch(targets, |state| {
+            notify(Event::Sessions(state));
+        });
+    });
+    let notify = make_notifier();
+    scan_inventory(watch_targets.clone(), move |event| {
+        notify(event);
+    });
+    let booster = booster::Booster::open().map_err(|err| err.to_string());
+
+    let mut latest_inventory = None;
+    let mut latest_sessions = None;
+    if hidden_start && tray.is_ok() {
+        // Keep only the newest state while no GUI exists. The watcher runs in this mode too.
+        loop {
+            match events.recv() {
+                Ok(Event::Tray(tray::Action::Open)) => break,
+                Ok(event @ Event::Inventory(..)) => latest_inventory = Some(event),
+                Ok(event @ Event::Sessions(..)) => latest_sessions = Some(event),
+                Ok(Event::Tray(tray::Action::Exit)) | Err(_) => return Ok(()),
+                Ok(_) => {}
+            }
+        }
+    }
+    let startup_events = [latest_inventory, latest_sessions]
+        .into_iter()
+        .flatten()
+        .collect();
+    let background = Background {
+        startup_events,
+        sender,
+        events,
+        watch_targets,
+        tray,
+        booster,
+        startup_error: startup_error.or(activation_error),
+    };
     eframe::run_native(
         "FrameCore",
         eframe::NativeOptions {
@@ -25,11 +100,39 @@ pub fn run() -> eframe::Result {
                 .with_min_inner_size([600.0, 450.0]),
             ..Default::default()
         },
-        Box::new(|cc| {
+        Box::new(move |cc| {
+            let _ = wake.set(cc.egui_ctx.clone());
             cc.egui_ctx.set_visuals(Visuals::dark());
-            Ok(Box::new(App::new(&cc.egui_ctx)))
+            Ok(Box::new(App::new(&cc.egui_ctx, background)))
         }),
     )
+}
+
+fn scan_inventory(
+    watch_targets: Sender<Vec<watch::Target>>,
+    notify: impl FnOnce(Event) + Send + 'static,
+) {
+    thread::spawn(move || {
+        let (games, folders, error) = catalog::discover();
+        let targets = games
+            .iter()
+            .filter_map(|game| {
+                watch::Target::new(game.name.clone(), game.confirmed_executable()?).ok()
+            })
+            .collect();
+        let _ = watch_targets.send(targets);
+        notify(Event::Inventory(games, folders, error));
+    });
+}
+
+struct Background {
+    startup_events: VecDeque<Event>,
+    sender: Sender<Event>,
+    events: Receiver<Event>,
+    watch_targets: Sender<Vec<watch::Target>>,
+    tray: Result<tray::Tray, String>,
+    booster: Result<booster::Booster, String>,
+    startup_error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +143,7 @@ enum Page {
 }
 
 enum Event {
+    Tray(tray::Action),
     Inventory(Vec<catalog::Game>, Vec<PathBuf>, Option<String>),
     Sessions(watch::State),
     Hardware(Result<hardware::Hardware, String>),
@@ -49,6 +153,7 @@ enum Event {
 
 struct App {
     page: Page,
+    startup_events: VecDeque<Event>,
     events: Receiver<Event>,
     sender: Sender<Event>,
     sample: Sender<()>,
@@ -60,6 +165,11 @@ struct App {
     folder_path: String,
     folder_error: Option<String>,
     watch_targets: Sender<Vec<watch::Target>>,
+    tray: Result<tray::Tray, String>,
+    window_hidden: bool,
+    exit_requested: bool,
+    startup_error: Option<String>,
+    exit_message: bool,
     sessions: Option<watch::State>,
     booster: Result<booster::Booster, String>,
     booster_target: Option<watch::Session>,
@@ -80,16 +190,17 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &Context) -> Self {
-        let (sender, events) = mpsc::channel();
+    fn new(ctx: &Context, background: Background) -> Self {
+        let Background {
+            startup_events,
+            sender,
+            events,
+            watch_targets,
+            tray,
+            booster,
+            startup_error,
+        } = background;
         let (sample, requests) = mpsc::channel::<()>();
-        let (watch_targets, targets) = mpsc::channel();
-        let (watch_sender, watch_ctx) = (sender.clone(), ctx.clone());
-        thread::spawn(move || {
-            watch::watch(targets, |state| {
-                post(&watch_sender, &watch_ctx, Event::Sessions(state))
-            });
-        });
         let (system_sender, system_ctx) = (sender.clone(), ctx.clone());
         thread::spawn(move || {
             let (mut scanner, hardware) = match hardware::Scanner::new() {
@@ -106,19 +217,25 @@ impl App {
         });
         let mut app = Self {
             page: Page::Games,
+            startup_events,
             events,
             sender,
             sample,
             sample_pending: false,
             last_sample: Instant::now(),
-            inventory_pending: false,
+            inventory_pending: true,
             inventory_error: None,
             folders: Vec::new(),
             folder_path: String::new(),
             folder_error: None,
             watch_targets,
+            tray,
+            window_hidden: false,
+            exit_requested: false,
+            startup_error,
+            exit_message: false,
             sessions: None,
-            booster: booster::Booster::open().map_err(|err| err.to_string()),
+            booster,
             booster_target: None,
             games: Vec::new(),
             selected: None,
@@ -137,7 +254,6 @@ impl App {
             hardware: None,
             usage: None,
         };
-        app.refresh_games(ctx);
         app.request_sample();
         app
     }
@@ -145,9 +261,8 @@ impl App {
     fn refresh_games(&mut self, ctx: &Context) {
         self.inventory_pending = true;
         let (sender, ctx) = (self.sender.clone(), ctx.clone());
-        thread::spawn(move || {
-            let (games, folders, error) = catalog::discover();
-            post(&sender, &ctx, Event::Inventory(games, folders, error));
+        scan_inventory(self.watch_targets.clone(), move |event| {
+            post(&sender, &ctx, event)
         });
     }
 
@@ -476,6 +591,10 @@ impl App {
 
     fn booster(&mut self, ui: &mut Ui) {
         ui.heading("Game Booster");
+        ui.collapsing("Автозапуск и трей", |ui| {
+            self.startup_settings(ui)
+        });
+        ui.add_space(8.0);
         ui.label("Проверка схемы «Высокая производительность»");
         ui.weak("Включается по кнопке для текущей игры. Может повысить энергопотребление. Влияние на FPS предстоит измерить.");
         ui.add_space(8.0);
@@ -533,6 +652,55 @@ impl App {
             } else {
                 ui.label(notice);
             }
+        }
+    }
+
+    fn startup_settings(&mut self, ui: &mut Ui) {
+        if let Err(error) = &self.tray {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Трей недоступен: {error}"),
+            );
+            return;
+        }
+        match background::startup() {
+            Ok(status) => {
+                let info = match status {
+                    background::Startup::Disabled => "Автозапуск выключен.",
+                    background::Startup::ThisCopy => {
+                        "FrameCore запускается в трее при входе в Windows."
+                    }
+                    background::Startup::OtherCopy => {
+                        "Автозапуск настроен на другую копию FrameCore."
+                    }
+                };
+                ui.label(info);
+                ui.horizontal(|ui| {
+                    if status != background::Startup::ThisCopy
+                        && ui.button("Включить автозапуск этой копии").clicked()
+                    {
+                        self.startup_error = background::change_startup(true)
+                            .err()
+                            .map(|err| err.to_string());
+                        ui.ctx().request_repaint();
+                    }
+                    if status != background::Startup::Disabled
+                        && ui.button("Выключить автозапуск").clicked()
+                    {
+                        self.startup_error = background::change_startup(false)
+                            .err()
+                            .map(|err| err.to_string());
+                        ui.ctx().request_repaint();
+                    }
+                });
+            }
+            Err(err) => {
+                ui.colored_label(ui.visuals().error_fg_color, err.to_string());
+            }
+        }
+        ui.weak("Свернуть или закрыть окно — оставить FrameCore в трее. Для завершения выберите «Выйти» в меню значка.");
+        if let Some(error) = &self.startup_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
     }
 
@@ -636,8 +804,26 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        while let Ok(event) = self.events.try_recv() {
+        let mut opening = false;
+        while let Some(event) = self
+            .startup_events
+            .pop_front()
+            .or_else(|| self.events.try_recv().ok())
+        {
             match event {
+                Event::Tray(action) => {
+                    if matches!(action, tray::Action::Exit) && self.started.is_none() {
+                        self.exit_requested = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    } else {
+                        self.exit_message = matches!(action, tray::Action::Exit);
+                        opening = true;
+                        self.window_hidden = false;
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                }
                 Event::Inventory(games, folders, error) => {
                     let previous = self.selected.and_then(|i| self.games.get(i));
                     self.selected = previous.and_then(|previous| {
@@ -647,13 +833,6 @@ impl eframe::App for App {
                                 && game.source == previous.source
                         })
                     });
-                    let targets = games
-                        .iter()
-                        .filter_map(|game| {
-                            watch::Target::new(game.name.clone(), game.confirmed_executable()?).ok()
-                        })
-                        .collect();
-                    let _ = self.watch_targets.send(targets);
                     self.games = games;
                     self.folders = folders;
                     self.inventory_pending = false;
@@ -694,7 +873,15 @@ impl eframe::App for App {
                 i.viewport().close_requested(),
             )
         });
-        if closing {
+        if self.tray.is_ok() && !self.exit_requested && (closing || minimized) {
+            if closing {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            if !opening && !self.window_hidden {
+                self.window_hidden = true;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
+        } else if closing {
             if self.started.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             } else if let Ok(booster) = &mut self.booster {
@@ -702,6 +889,7 @@ impl eframe::App for App {
             }
         }
         if !minimized
+            && !self.window_hidden
             && self.page == Page::System
             && self.last_sample.elapsed() >= hardware::SAMPLE_INTERVAL
         {
@@ -741,6 +929,12 @@ impl eframe::App for App {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(12.0);
+                if let Err(error) = &self.tray {
+                    ui.weak(format!("Трей недоступен: {error}"));
+                }
+                if self.exit_message && self.started.is_some() {
+                    ui.label("Чтобы выйти, остановите запись или дождитесь её завершения.");
+                }
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {

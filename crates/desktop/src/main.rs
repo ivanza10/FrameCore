@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod background;
+#[cfg(windows)]
 mod booster;
 #[cfg(windows)]
 mod capture;
@@ -16,6 +18,8 @@ mod game_folders;
 mod hardware;
 #[cfg(any(windows, test))]
 mod power_trial;
+#[cfg(windows)]
+mod tray;
 #[cfg(windows)]
 mod watch;
 
