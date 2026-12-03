@@ -35,7 +35,7 @@ enum Page {
 }
 
 enum Event {
-    Inventory(Vec<catalog::Game>, Option<String>),
+    Inventory(Vec<catalog::Game>, Vec<PathBuf>, Option<String>),
     Sessions(watch::State),
     Hardware(Result<hardware::Hardware, String>),
     Usage(hardware::Usage),
@@ -51,6 +51,9 @@ struct App {
     last_sample: Instant,
     inventory_pending: bool,
     inventory_error: Option<String>,
+    folders: Vec<PathBuf>,
+    folder_path: String,
+    folder_error: Option<String>,
     watch_targets: Sender<Vec<watch::Target>>,
     sessions: Option<watch::State>,
     games: Vec<catalog::Game>,
@@ -101,6 +104,9 @@ impl App {
             last_sample: Instant::now(),
             inventory_pending: false,
             inventory_error: None,
+            folders: Vec::new(),
+            folder_path: String::new(),
+            folder_error: None,
             watch_targets,
             sessions: None,
             games: Vec::new(),
@@ -127,8 +133,8 @@ impl App {
         self.inventory_pending = true;
         let (sender, ctx) = (self.sender.clone(), ctx.clone());
         thread::spawn(move || {
-            let (games, error) = catalog::discover();
-            post(&sender, &ctx, Event::Inventory(games, error));
+            let (games, folders, error) = catalog::discover();
+            post(&sender, &ctx, Event::Inventory(games, folders, error));
         });
     }
 
@@ -276,11 +282,60 @@ impl App {
         } else if self.inventory_pending {
             ui.weak("Ищем установленные игры…");
         } else if self.games.is_empty() {
-            ui.weak("В Steam, Epic Games и Battlestate Games подходящие установки не найдены. Укажите путь вручную.");
+            ui.weak("Игры не найдены. Добавьте папку с играми или укажите игровой EXE.");
         }
         if let Some(game) = self.selected.and_then(|i| self.games.get(i)) {
             ui.add(Label::new(game.directory.display().to_string()).wrap());
         }
+        ui.collapsing("Папки с играми", |ui| {
+            ui.weak("Выберите общую папку для установок вне лаунчеров или папку одной игры.");
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut self.folder_path).hint_text(r"D:\Games"));
+                if ui
+                    .add_enabled(
+                        !self.inventory_pending && self.started.is_none(),
+                        egui::Button::new("Добавить папку"),
+                    )
+                    .clicked()
+                {
+                    match catalog::add_folder(&self.folder_path) {
+                        Ok(()) => {
+                            self.folder_path.clear();
+                            self.folder_error = None;
+                            self.refresh_games(ui.ctx());
+                        }
+                        Err(err) => self.folder_error = Some(err.to_string()),
+                    }
+                }
+            });
+            let mut remove = None;
+            for folder in &self.folders {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.inventory_pending && self.started.is_none(),
+                            egui::Button::new("Убрать"),
+                        )
+                        .clicked()
+                    {
+                        remove = Some(folder.clone());
+                    }
+                    ui.add(Label::new(folder.display().to_string()).wrap());
+                });
+            }
+            if let Some(folder) = remove {
+                match catalog::remove_folder(&folder) {
+                    Ok(()) => {
+                        self.folder_error = None;
+                        self.refresh_games(ui.ctx());
+                    }
+                    Err(err) => self.folder_error = Some(err.to_string()),
+                }
+            }
+            if let Some(error) = &self.folder_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        });
         ui.add_space(12.0);
         ui.label("Исполняемый файл игры");
         ui.add_enabled(
@@ -462,7 +517,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Inventory(games, error) => {
+                Event::Inventory(games, folders, error) => {
                     let previous = self.selected.and_then(|i| self.games.get(i));
                     self.selected = previous.and_then(|previous| {
                         games.iter().position(|game| {
@@ -479,6 +534,7 @@ impl eframe::App for App {
                         .collect();
                     let _ = self.watch_targets.send(targets);
                     self.games = games;
+                    self.folders = folders;
                     self.inventory_pending = false;
                     self.inventory_error = error;
                 }

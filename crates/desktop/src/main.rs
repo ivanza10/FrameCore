@@ -6,6 +6,8 @@ mod app;
 mod capture;
 #[cfg(windows)]
 mod catalog;
+#[cfg(any(windows, test))]
+mod game_folders;
 #[cfg(windows)]
 mod hardware;
 #[cfg(windows)]

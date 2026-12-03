@@ -1,5 +1,6 @@
+use crate::game_folders;
 use keyvalues_parser::{Obj, Value};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeSet,
     env,
@@ -7,14 +8,19 @@ use std::{
     io::{self, BufWriter, Write},
     path::{Component, Path, PathBuf},
 };
+use windows_sys::Win32::{
+    Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
+    System::WindowsProgramming::DRIVE_FIXED,
+};
 use winreg::{
     RegKey,
     enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY},
 };
 
-const TARKOV_EXE: &str = "EscapeFromTarkov.exe";
 const BATTLESTATE_SOURCE: &str = "Battlestate Games";
 pub const MANUAL_SOURCE: &str = "Вручную";
+const FOLDER_SOURCE: &str = "Папка с играми";
+const STEAM_REDISTRIBUTABLES: &str = "228980";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Game {
@@ -28,7 +34,7 @@ impl Game {
     pub fn confirmed_executable(&self) -> Option<&Path> {
         // A launcher manifest can point at a bootstrapper instead of the game.
         match self.source.as_str() {
-            MANUAL_SOURCE | BATTLESTATE_SOURCE => self.executable.as_deref(),
+            MANUAL_SOURCE | BATTLESTATE_SOURCE | FOLDER_SOURCE => self.executable.as_deref(),
             _ => None,
         }
     }
@@ -41,19 +47,18 @@ pub fn data_dir() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Windows не вернула LOCALAPPDATA"))
 }
 
-fn manual_path() -> io::Result<PathBuf> {
-    Ok(data_dir()?.join("games.json"))
-}
-
-pub fn read_manual() -> io::Result<Vec<Game>> {
-    match File::open(manual_path()?) {
+fn read_list<T: DeserializeOwned>(file: &str) -> io::Result<Vec<T>> {
+    match File::open(data_dir()?.join(file)) {
         Ok(file) => Ok(serde_json::from_reader(file)?),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(err) => Err(err),
     }
 }
 
-pub fn add_manual(game: Game) -> io::Result<()> {
+fn update_list<T: DeserializeOwned + Serialize>(
+    filename: &str,
+    update: impl FnOnce(&mut Vec<T>),
+) -> io::Result<()> {
     let dir = data_dir()?;
     fs::create_dir_all(&dir)?;
     let lock = OpenOptions::new()
@@ -61,19 +66,56 @@ pub fn add_manual(game: Game) -> io::Result<()> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("games.lock"))?;
+        .open(dir.join(Path::new(filename).with_extension("lock")))?;
     lock.try_lock()?;
-    let mut games = read_manual()?;
-    games.retain(|existing| existing.executable != game.executable);
-    games.push(game);
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    let mut values = read_list(filename)?;
+    update(&mut values);
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
     let mut writer = BufWriter::new(file.as_file_mut());
-    serde_json::to_writer_pretty(&mut writer, &games)?;
+    serde_json::to_writer_pretty(&mut writer, &values)?;
     writer.flush()?;
     drop(writer);
     file.as_file().sync_all()?;
-    file.persist(manual_path()?)?;
+    file.persist(dir.join(filename))?;
     Ok(())
+}
+
+pub fn add_manual(game: Game) -> io::Result<()> {
+    update_list("games.json", |games: &mut Vec<Game>| {
+        games.retain(|existing| existing.executable != game.executable);
+        games.push(game);
+    })
+}
+
+pub fn add_folder(text: &str) -> io::Result<()> {
+    let path = Path::new(text.trim().trim_matches('"'));
+    if !path.is_absolute() || !path.is_dir() || path.parent().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            r"Укажите существующую папку с играми, например D:\Games.",
+        ));
+    }
+    let canonical = path.canonicalize()?;
+    if canonical.parent().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Укажите папку внутри диска.",
+        ));
+    }
+    update_list("game-folders.json", |folders: &mut Vec<PathBuf>| {
+        if !folders
+            .iter()
+            .any(|folder| folder.canonicalize().ok().as_ref() == Some(&canonical))
+        {
+            folders.push(path.to_path_buf());
+        }
+    })
+}
+
+pub fn remove_folder(path: &Path) -> io::Result<()> {
+    update_list("game-folders.json", |folders: &mut Vec<PathBuf>| {
+        folders.retain(|folder| folder != path)
+    })
 }
 
 pub fn exe_path(text: &str) -> Option<PathBuf> {
@@ -84,19 +126,58 @@ pub fn exe_path(text: &str) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
-pub fn discover() -> (Vec<Game>, Option<String>) {
-    let mut games = steam();
+pub fn discover() -> (Vec<Game>, Vec<PathBuf>, Option<String>) {
+    let mut games = battlestate();
+    let mut errors = Vec::new();
+    match read_list::<Game>("games.json") {
+        Ok(manual) => games.extend(manual),
+        Err(err) => errors.push(format!("Не удалось прочитать сохранённые игры: {err}")),
+    }
+    games.extend(steam());
     games.extend(epic());
-    games.extend(tarkov());
-    let error = match read_manual() {
-        Ok(manual) => {
-            games.extend(manual);
-            None
+    let folders = match read_list::<PathBuf>("game-folders.json") {
+        Ok(folders) => folders,
+        Err(err) => {
+            errors.push(format!("Не удалось прочитать папки с играми: {err}"));
+            Vec::new()
         }
-        Err(err) => Some(format!("Не удалось прочитать сохранённые игры: {err}")),
     };
+    for folder in &folders {
+        if folder.is_absolute() && folder.parent().is_some() {
+            games.extend(
+                game_folders::find_executables(folder)
+                    .into_iter()
+                    .filter_map(folder_game),
+            );
+        }
+    }
+    let mut known = BTreeSet::new();
+    games.retain(|game| {
+        let location = game.executable.as_ref().unwrap_or(&game.directory);
+        known.insert(location.canonicalize().unwrap_or_else(|_| location.clone()))
+    });
     games.sort_by_cached_key(|game| (game.name.to_lowercase(), game.source.clone()));
-    (games, error)
+    let error = (!errors.is_empty()).then(|| errors.join("\n"));
+    (games, folders, error)
+}
+
+fn folder_game(executable: PathBuf) -> Option<Game> {
+    let filename = executable.file_name()?;
+    let directory = executable.parent()?.to_path_buf();
+    let battlestate = game_folders::battlestate_name(filename);
+    let (name, source) = match battlestate {
+        Some(name) => (name.to_owned(), BATTLESTATE_SOURCE),
+        None => (
+            executable.file_stem()?.to_string_lossy().into_owned(),
+            FOLDER_SOURCE,
+        ),
+    };
+    Some(Game {
+        name,
+        source: source.into(),
+        directory,
+        executable: Some(executable),
+    })
 }
 
 fn last<'a, 'text>(object: &'a Obj<'text>, key: &str) -> Option<&'a Value<'text>> {
@@ -167,12 +248,18 @@ fn steam() -> Vec<Game> {
         .filter_map(|entry| {
             let path = entry.path();
             let filename = path.file_name()?.to_str()?;
-            if !filename.starts_with("appmanifest_") || !filename.ends_with(".acf") {
+            let app_id = filename
+                .strip_prefix("appmanifest_")?
+                .strip_suffix(".acf")?;
+            if app_id == STEAM_REDISTRIBUTABLES {
                 return None;
             }
             let value = read_vdf(&path)?;
             let manifest = value.get_obj()?;
             let name = last(manifest, "name")?.get_str()?.to_owned();
+            if name.eq_ignore_ascii_case("Steamworks Common Redistributables") {
+                return None;
+            }
             let leaf = last(manifest, "installdir")?.get_str()?;
             let [Component::Normal(leaf)] = Path::new(leaf).components().collect::<Vec<_>>()[..]
             else {
@@ -227,42 +314,62 @@ fn epic() -> Vec<Game> {
         .collect()
 }
 
-fn tarkov() -> Vec<Game> {
+fn battlestate() -> Vec<Game> {
     let mut directories = BTreeSet::new();
     for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
         for view in [KEY_WOW64_32KEY, KEY_WOW64_64KEY] {
             let reg = RegKey::predef(hive);
             let uninstall = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
-            if let Ok(entries) = reg.open_subkey_with_flags(uninstall, KEY_READ | view) {
-                for name in entries.enum_keys().filter_map(Result::ok) {
-                    let Ok(key) = entries.open_subkey(&name) else {
-                        continue;
-                    };
-                    let title: String = key.get_value("DisplayName").unwrap_or_default();
-                    if title.eq_ignore_ascii_case("Escape from Tarkov")
-                        && let Ok(path) = key.get_value::<String, _>("InstallLocation")
-                    {
-                        directories.insert(PathBuf::from(path.trim_matches('"')));
-                    }
+            let Ok(entries) = reg.open_subkey_with_flags(uninstall, KEY_READ | view) else {
+                continue;
+            };
+            for name in entries.enum_keys().filter_map(Result::ok) {
+                let Ok(key) = entries.open_subkey(&name) else {
+                    continue;
+                };
+                let launcher_key = name.to_ascii_lowercase().starts_with("escapefromtarkov");
+                let title: String = key.get_value("DisplayName").unwrap_or_default();
+                if (launcher_key
+                    || game_folders::BATTLESTATE_GAMES
+                        .iter()
+                        .any(|(name, _, _)| title.eq_ignore_ascii_case(name)))
+                    && let Ok(path) = key.get_value::<String, _>("InstallLocation")
+                {
+                    directories.insert(PathBuf::from(path.trim().trim_matches('"')));
                 }
             }
         }
     }
-    if let Some(drive) = env::var_os("SystemDrive") {
-        let mut default_path = drive;
-        default_path.push(r"\Battlestate Games\EFT");
-        directories.insert(PathBuf::from(default_path));
+    // Probe only known installation paths on fixed local drives.
+    let drive_mask = unsafe { GetLogicalDrives() };
+    for index in 0..26 {
+        if drive_mask & (1 << index) == 0 {
+            continue;
+        }
+        let letter = b'A' + index;
+        let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+        // GetDriveTypeW receives a terminated drive root and performs no recursive scan.
+        if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+            continue;
+        }
+        let base = PathBuf::from(format!(r"{}:\Battlestate Games", char::from(letter)));
+        for (_, _, names) in game_folders::BATTLESTATE_GAMES {
+            directories.extend(names.iter().map(|name| base.join(name)));
+        }
     }
     directories
         .into_iter()
-        .filter_map(|directory| {
-            let executable = directory.join(TARKOV_EXE);
-            (directory.is_absolute() && executable.is_file()).then_some(Game {
-                name: "Escape from Tarkov".into(),
-                directory,
-                source: BATTLESTATE_SOURCE.into(),
-                executable: Some(executable),
-            })
+        .filter(|directory| directory.is_absolute())
+        .flat_map(|directory| {
+            game_folders::BATTLESTATE_GAMES
+                .iter()
+                .filter_map(move |(_, exe, _)| {
+                    let executable = directory.join(exe);
+                    executable
+                        .is_file()
+                        .then(|| folder_game(executable))
+                        .flatten()
+                })
         })
         .collect()
 }
