@@ -3,8 +3,8 @@ use crate::{
     watch,
 };
 use eframe::egui::{
-    self, ComboBox, Context, Frame, Label, Pos2, RichText, ScrollArea, Sense, Shape, Stroke,
-    TextEdit, Ui, Vec2, ViewportBuilder, ViewportCommand,
+    self, ComboBox, Context, Frame, Label, RichText, ScrollArea, Stroke, TextEdit, Ui,
+    ViewportBuilder, ViewportCommand,
 };
 use std::{
     collections::VecDeque,
@@ -118,7 +118,7 @@ pub fn run() -> eframe::Result {
         "FrameCore",
         eframe::NativeOptions {
             viewport: ViewportBuilder::default()
-                .with_inner_size([920.0, 680.0])
+                .with_inner_size([1040.0, 720.0])
                 .with_min_inner_size([460.0, 400.0]),
             ..Default::default()
         },
@@ -677,9 +677,8 @@ impl App {
     }
 
     fn games(&mut self, ui: &mut Ui) {
-        ui.add_space(19.0);
         design::title(ui, "Игры и FPS", false);
-        ui.vertical_centered(|ui| match &self.sessions {
+        match &self.sessions {
             None => {
                 ui.weak("Проверяем, какие игры запущены…");
             }
@@ -697,10 +696,11 @@ impl App {
                     ui.label(format!("Запущена: {}", session.name));
                 }
             }
-        });
-        ui.add_space(14.0);
+        }
+        ui.add_space(16.0);
         design::sheet(ui, |ui| {
-            ui.label(RichText::new("Замер FPS и плавности").size(17.0).strong());
+            design::section_title(ui, "Замер FPS и плавности");
+            ui.add_space(5.0);
             let recording = self.started.is_some();
             ui.add_enabled_ui(!recording, |ui| {
                 if ui.available_width() >= 500.0 {
@@ -972,8 +972,6 @@ impl App {
     fn booster(&mut self, ui: &mut Ui) {
         use boost_session::{Command, Mode};
 
-        ui.add_space(24.0);
-        design::title(ui, "Game Boost", true);
         let mode = self.boost_status.as_ref().map(|status| status.mode);
         let active = mode.is_some_and(Mode::active);
         let restore = mode == Some(Mode::RestoreRequired);
@@ -996,70 +994,61 @@ impl App {
             }
             Some(Mode::Unavailable) => ("Booster недоступен", muted, false),
         };
-        ui.add_space(8.0);
-        ui.vertical_centered(|ui| {
-            let width = ui.available_width().min(470.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, 0.0),
-                egui::Layout::top_down(egui::Align::Center),
-                |ui| {
-                    design::status(ui, text, color, filled);
-                    ui.add(
-                        Label::new(RichText::new(format!("Схема питания · {plan}")).weak()).wrap(),
-                    );
-                    ui.add_space(13.0);
-
-                    let mut automatic = self
-                        .boost_status
-                        .as_ref()
-                        .is_some_and(|status| status.automatic);
-                    let enabled = mode.is_some_and(|mode| mode != Mode::Unavailable);
-                    let label = if restore {
-                        "Вернуть прежнюю схему"
-                    } else if active {
-                        "Выключить Booster"
+        design::hero(
+            ui,
+            |ui| {
+                design::title(ui, "Game Boost", true);
+                ui.weak("Схема питания на время игры");
+                ui.add_space(14.0);
+                let mut automatic = self
+                    .boost_status
+                    .as_ref()
+                    .is_some_and(|status| status.automatic);
+                let enabled = mode.is_some_and(|mode| mode != Mode::Unavailable);
+                let label = if restore {
+                    "Вернуть прежнюю схему"
+                } else if active {
+                    "Выключить Booster"
+                } else {
+                    "Включить сейчас"
+                };
+                if design::power(
+                    ui,
+                    label,
+                    active || restore || (enabled && !preserve_cortex && self.started.is_none()),
+                    active,
+                )
+                .clicked()
+                {
+                    let command = if active || restore {
+                        Command::Stop
                     } else {
-                        "Включить сейчас"
+                        Command::StartManual
                     };
-                    let controls = |ui: &mut Ui| {
-                        if ui
-                            .add_enabled(
-                                enabled && self.started.is_none(),
-                                egui::Checkbox::new(&mut automatic, "Включать при запуске игры"),
-                            )
-                            .changed()
-                        {
-                            let _ = self.booster.input.send(Command::SetAutomatic(automatic));
-                        }
-                        if design::power(
-                            ui,
-                            label,
-                            active
-                                || restore
-                                || (enabled && !preserve_cortex && self.started.is_none()),
-                            active,
-                        )
-                        .clicked()
-                        {
-                            let _ = self.booster.input.send(if active || restore {
-                                Command::Stop
-                            } else {
-                                Command::StartManual
-                            });
-                        }
-                    };
-                    if width >= 440.0 {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(width, 44.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            controls,
-                        );
-                    } else {
-                        ui.vertical_centered(controls);
-                    }
-                },
-            );
-        });
+                    let _ = self.booster.input.send(command);
+                }
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(
+                        enabled && self.started.is_none(),
+                        egui::Checkbox::new(&mut automatic, "Включать при запуске игры"),
+                    )
+                    .changed()
+                {
+                    let _ = self.booster.input.send(Command::SetAutomatic(automatic));
+                }
+            },
+            |ui| {
+                design::section_title(ui, "Состояние сеанса");
+                ui.add_space(5.0);
+                design::status(ui, text, color, filled);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(5.0);
+                ui.weak("Текущая схема питания");
+                ui.add(Label::new(RichText::new(&plan).strong()).wrap());
+            },
+        );
         let notice = self
             .boost_status
             .as_ref()
@@ -1077,7 +1066,7 @@ impl App {
         }
         if let Some((message, false)) = &notice {
             ui.add_space(7.0);
-            ui.vertical_centered(|ui| ui.add(Label::new(RichText::new(message).weak()).wrap()));
+            ui.add(Label::new(RichText::new(message).weak()).wrap());
         }
         ui.add_space(18.0);
 
@@ -1311,14 +1300,11 @@ impl App {
     }
 
     fn system(&mut self, ui: &mut Ui) {
-        ui.add_space(19.0);
         design::title(ui, "Система", false);
-        ui.vertical_centered(|ui| {
-            if let Some(Ok(hw)) = &self.hardware {
-                ui.label(RichText::new(&hw.os).weak());
-            }
-        });
-        ui.add_space(14.0);
+        if let Some(Ok(hw)) = &self.hardware {
+            ui.label(RichText::new(&hw.os).weak());
+        }
+        ui.add_space(16.0);
         if let (Some(Ok(hw)), Some(usage)) = (&self.hardware, &self.usage) {
             let used = usage.ram_total.saturating_sub(usage.ram_available);
             let gpu = usage.gpus.first();
@@ -1351,23 +1337,23 @@ impl App {
                     gpu_load.map(|load| load / 100.0),
                 ),
             ];
-            design::sheet(ui, |ui| {
-                if ui.available_width() >= 500.0 {
-                    ui.columns(3, |columns| {
-                        for (column, (label, value, detail, fraction)) in
-                            columns.iter_mut().zip(metrics)
-                        {
-                            design::meter(column, label, value, detail, fraction);
-                        }
-                    });
-                } else {
-                    for (label, value, detail, fraction) in metrics {
-                        design::meter(ui, label, value, detail, fraction);
-                        ui.add_space(9.0);
+            if ui.available_width() >= 700.0 {
+                ui.columns(3, |columns| {
+                    for (column, (label, value, detail, fraction)) in
+                        columns.iter_mut().zip(metrics)
+                    {
+                        design::sheet(column, |ui| {
+                            design::meter(ui, label, value, detail, fraction)
+                        });
                     }
+                });
+            } else {
+                for (label, value, detail, fraction) in metrics {
+                    design::sheet(ui, |ui| design::meter(ui, label, value, detail, fraction));
+                    ui.add_space(4.0);
                 }
-            });
-            ui.add_space(9.0);
+            }
+            ui.add_space(10.0);
             design::row(
                 ui,
                 "Оборудование",
@@ -1625,58 +1611,53 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        let rect = ui.max_rect().shrink(10.0);
-        self.backdrop.paint(ui, rect);
-        Frame::new()
-            .inner_margin(egui::Margin::symmetric(24, 20))
+        self.backdrop.paint(ui);
+        design::navigation(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let tab_width = (ui.available_width() - 12.0) / 3.0;
+            for (page, title) in [
+                (Page::Booster, "Game Boost"),
+                (Page::Games, "Игры и FPS"),
+                (Page::System, "Система"),
+            ] {
+                if design::tab(ui, title, page == self.page, tab_width).clicked() {
+                    self.page = page;
+                    if page != Page::System {
+                        self.release_sampler();
+                    }
+                }
+            }
+        });
+
+        ScrollArea::vertical()
+            .id_salt(self.page)
+            .auto_shrink([false, false])
+            .content_margin(egui::Margin::symmetric(24, 25))
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width().min(338.0), 35.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
+                        egui::vec2(ui.available_width().min(940.0), 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            let tab_width = (ui.available_width() - 20.0) / 3.0;
-                            for (page, title) in [
-                                (Page::Booster, "Game Boost"),
-                                (Page::Games, "Игры и FPS"),
-                                (Page::System, "Система"),
-                            ] {
-                                if design::tab(ui, title, page == self.page, tab_width).clicked() {
-                                    self.page = page;
-                                    if page != Page::System {
-                                        self.release_sampler();
-                                    }
-                                }
+                            ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
+                            if let Err(error) = &self.tray {
+                                ui.weak(format!(
+                                    "Недоступен значок FrameCore рядом с часами: {error}"
+                                ));
+                            }
+                            if self.exit_message && self.started.is_some() {
+                                ui.label(
+                                    "Чтобы выйти, остановите запись или дождитесь её завершения.",
+                                );
+                            }
+                            match self.page {
+                                Page::Games => self.games(ui),
+                                Page::Booster => self.booster(ui),
+                                Page::System => self.system(ui),
                             }
                         },
                     );
                 });
-                if let Err(error) = &self.tray {
-                    ui.weak(format!(
-                        "Недоступен значок FrameCore рядом с часами: {error}"
-                    ));
-                }
-                if self.exit_message && self.started.is_some() {
-                    ui.label("Чтобы выйти, остановите запись или дождитесь её завершения.");
-                }
-                ScrollArea::vertical()
-                    .id_salt(self.page)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(ui.available_width().min(690.0), 0.0),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| match self.page {
-                                    Page::Games => self.games(ui),
-                                    Page::Booster => self.booster(ui),
-                                    Page::System => self.system(ui),
-                                },
-                            );
-                        });
-                        ui.add_space(10.0);
-                    });
             });
     }
 }
@@ -1808,36 +1789,7 @@ fn show_result(ui: &mut Ui, result: &capture::Benchmark) {
             ui.label(format!("{label} · {value}"));
         }
     }
-    let peak = data.frames_ms.iter().copied().fold(50.0f64, f64::max);
-    ui.label(format!(
-        "Интервал между кадрами · шкала от 0 до {peak:.1} мс"
-    ));
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(1.0), 130.0),
-        Sense::hover(),
-    );
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6, ui.visuals().faint_bg_color);
-    let series = &data.frames_ms;
-    let samples = series.len().div_ceil((rect.width() as usize).max(2));
-    let bins = series.len().div_ceil(samples);
-    let points = series
-        .chunks(samples)
-        .enumerate()
-        .map(|(i, chunk)| {
-            let local_peak = chunk.iter().copied().fold(0.0f64, f64::max);
-            let x = i as f32 / bins.saturating_sub(1).max(1) as f32;
-            let y = (local_peak / peak) as f32;
-            Pos2::new(
-                rect.left() + rect.width() * x,
-                rect.bottom() - rect.height() * y,
-            )
-        })
-        .collect::<Vec<_>>();
-    painter.add(Shape::line(
-        points,
-        Stroke::new(1.4, ui.visuals().hyperlink_color),
-    ));
+    design::frame_times(ui, &data.frames_ms);
     ui.collapsing("Расширенные метрики", |ui| {
         ui.label(format!(
             "FPS в худшем 0,1% кадров · {}",

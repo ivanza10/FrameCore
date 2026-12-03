@@ -1,13 +1,11 @@
 use eframe::egui::{
-    self, Color32, ColorImage, FontId, Frame, Image, Label, Rect, Response, RichText, Shape,
-    Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, Visuals, pos2, vec2,
+    self, Color32, FontId, Frame, Label, Mesh, Rect, Response, RichText, Shape, Stroke, StrokeKind,
+    Ui, Vec2, Visuals, pos2, vec2,
 };
+use std::sync::Arc;
 
-const NIGHT: Color32 = Color32::from_rgb(13, 24, 60);
-const COBALT: Color32 = Color32::from_rgb(48, 72, 223);
-const AQUA: Color32 = Color32::from_rgb(131, 238, 235);
-const SNOW: Color32 = Color32::from_rgb(245, 248, 255);
-const MIST: Color32 = Color32::from_rgb(197, 210, 250);
+const INK: Color32 = Color32::from_rgb(15, 33, 45);
+const ACCENT: Color32 = Color32::from_rgb(110, 211, 233);
 
 const HEADING: &str = "FrameCore headings";
 
@@ -47,37 +45,37 @@ pub fn visuals(dark: bool) -> Visuals {
     let (mut visuals, text, muted, panel, surface, field, hover, stroke, accent) = if dark {
         (
             Visuals::dark(),
-            SNOW,
-            MIST,
-            Color32::from_rgb(10, 16, 36),
-            Color32::from_rgb(16, 27, 70),
-            Color32::from_rgb(16, 26, 60),
-            Color32::from_rgb(28, 48, 108),
-            Color32::from_rgb(81, 103, 163),
-            AQUA,
+            Color32::from_rgb(235, 243, 249),
+            Color32::from_rgb(168, 188, 203),
+            Color32::from_rgb(16, 23, 31),
+            Color32::from_rgb(25, 38, 49),
+            Color32::from_rgb(18, 30, 40),
+            Color32::from_rgb(36, 55, 69),
+            Color32::from_rgb(52, 72, 86),
+            ACCENT,
         )
     } else {
         (
             Visuals::light(),
-            NIGHT,
-            Color32::from_rgb(47, 65, 108),
-            Color32::from_rgb(232, 239, 251),
-            Color32::from_rgb(248, 251, 255),
-            Color32::WHITE,
-            Color32::from_rgb(209, 229, 250),
-            Color32::from_rgb(146, 168, 208),
-            Color32::from_rgb(0, 100, 116),
+            INK,
+            Color32::from_rgb(74, 99, 119),
+            Color32::from_rgb(229, 239, 247),
+            Color32::from_rgb(248, 252, 255),
+            Color32::from_rgb(239, 247, 252),
+            Color32::from_rgb(217, 234, 245),
+            Color32::from_rgb(178, 200, 217),
+            Color32::from_rgb(0, 100, 125),
         )
     };
     visuals.panel_fill = panel;
     visuals.window_fill = surface;
     visuals.window_stroke = Stroke::new(1.0, stroke);
     visuals.extreme_bg_color = field;
-    visuals.faint_bg_color = hover.gamma_multiply(0.55);
+    visuals.faint_bg_color = mix(surface, hover, 0.42);
     visuals.text_edit_bg_color = Some(field);
     visuals.weak_text_color = Some(muted);
     visuals.hyperlink_color = accent;
-    visuals.selection.bg_fill = accent.gamma_multiply(0.35);
+    visuals.selection.bg_fill = mix(surface, accent, 0.19);
     visuals.selection.stroke = Stroke::new(1.0, text);
     for widget in [
         &mut visuals.widgets.noninteractive,
@@ -86,101 +84,78 @@ pub fn visuals(dark: bool) -> Visuals {
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        widget.bg_fill = surface;
-        widget.weak_bg_fill = surface;
+        widget.bg_fill = field;
+        widget.weak_bg_fill = field;
         widget.bg_stroke = Stroke::new(1.0, stroke);
         widget.fg_stroke = Stroke::new(1.0, text);
-        widget.corner_radius = 7.into();
+        widget.corner_radius = 8.into();
     }
     visuals.widgets.hovered.bg_fill = hover;
     visuals.widgets.hovered.weak_bg_fill = hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, mix(stroke, accent, 0.45));
     visuals.widgets.active.bg_stroke = Stroke::new(1.5, accent);
     visuals
 }
 
 #[derive(Default)]
 pub struct Backdrop {
-    dark: Option<TextureHandle>,
-    light: Option<TextureHandle>,
+    cached: Option<(Rect, bool, Arc<Mesh>)>,
 }
 
 impl Backdrop {
-    pub fn paint(&mut self, ui: &Ui, rect: Rect) {
+    pub fn paint(&mut self, ui: &Ui) {
+        let rect = ui.max_rect();
         let dark = ui.visuals().dark_mode;
-        let texture = if dark {
-            &mut self.dark
-        } else {
-            &mut self.light
-        };
-        let texture = texture.get_or_insert_with(|| {
-            let size = [512, 384];
-            let mut pixels = Vec::with_capacity(size[0] * size[1]);
-            for row in 0..size[1] {
-                for column in 0..size[0] {
-                    let x = column as f32 / (size[0] - 1) as f32;
-                    let y = row as f32 / (size[1] - 1) as f32;
-                    pixels.push(background_pixel(x, y, dark));
-                }
-            }
-            ui.ctx().load_texture(
-                if dark {
-                    "FrameCore blue waves"
-                } else {
-                    "FrameCore silver waves"
-                },
-                ColorImage::new(size, pixels),
-                TextureOptions::LINEAR,
-            )
-        });
-        Image::new((texture.id(), rect.size()))
-            .corner_radius(18)
-            .paint_at(ui, rect);
-        ui.painter()
-            .rect_stroke(rect, 18, ui.visuals().window_stroke, StrokeKind::Inside);
+        if self
+            .cached
+            .as_ref()
+            .is_none_or(|(bounds, theme, _)| *bounds != rect || *theme != dark)
+        {
+            self.cached = Some((rect, dark, Arc::new(background_mesh(rect, dark))));
+        }
+        if let Some((_, _, mesh)) = &self.cached {
+            ui.painter().add(Shape::Mesh(mesh.clone()));
+        }
     }
 }
 
-fn background_pixel(x: f32, y: f32, dark: bool) -> Color32 {
-    let light = (1.0 - ((x - 0.81) / 0.68).hypot((y + 0.12) / 0.77)).max(0.0);
-    let cobalt = (1.0 - ((x - 0.73) / 0.9).hypot((y - 1.03) / 0.83)).max(0.0);
-    let (mut color, bend) = if dark {
+fn background_mesh(rect: Rect, dark: bool) -> Mesh {
+    // GPU interpolation keeps the gradient independent of window resolution.
+    const COLUMNS: u32 = 24;
+    const ROWS: u32 = 18;
+    let (base, top, glow) = if dark {
         (
-            mix(
-                mix(NIGHT, COBALT, 0.13 * x + 0.64 * cobalt),
-                AQUA,
-                light.powi(2) * 0.43,
-            ),
-            Color32::from_rgb(164, 196, 255),
+            Color32::from_rgb(15, 22, 30),
+            Color32::from_rgb(25, 43, 56),
+            Color32::from_rgb(36, 78, 93),
         )
     } else {
         (
-            mix(
-                mix(
-                    Color32::from_rgb(244, 249, 255),
-                    Color32::from_rgb(158, 177, 251),
-                    cobalt * 0.75,
-                ),
-                Color32::from_rgb(153, 229, 234),
-                light.powi(2),
-            ),
-            Color32::from_rgb(96, 128, 222),
+            Color32::from_rgb(229, 239, 247),
+            Color32::from_rgb(240, 249, 253),
+            Color32::from_rgb(176, 222, 237),
         )
     };
-    for edge in [
-        0.27 + 0.98 * (x - 1.06).powi(2),
-        0.45 + 0.74 * (x - 0.66).powi(2) - 0.18 * x,
-    ] {
-        let distance = y - edge;
-        let line = (1.0 - distance.abs() / 0.004).max(0.0);
-        let shade = (0.13 - distance * 0.3).clamp(0.0, 0.13);
-        color = mix(
-            color,
-            bend,
-            line * 0.32 + if distance >= 0.0 { shade } else { 0.0 },
-        );
+    let mut mesh = Mesh::default();
+    for row in 0..=ROWS {
+        let y = row as f32 / ROWS as f32;
+        for column in 0..=COLUMNS {
+            let x = column as f32 / COLUMNS as f32;
+            let position = rect.min + vec2(rect.width() * x, rect.height() * y);
+            let upper = (1.0 - y).powi(2);
+            let dx = (x - 0.78) * 1.65;
+            let dy = (y + 0.12) * 2.15;
+            let light = (-(dx * dx + dy * dy)).exp() * upper * 0.55;
+            mesh.colored_vertex(position, mix(mix(base, top, upper), glow, light));
+            if row > 0 && column > 0 {
+                let current = row * (COLUMNS + 1) + column;
+                let top_right = current - COLUMNS - 1;
+                mesh.add_triangle(top_right - 1, top_right, current);
+                mesh.add_triangle(top_right - 1, current, current - 1);
+            }
+        }
     }
-    color
+    mesh
 }
 
 fn mix(first: Color32, second: Color32, amount: f32) -> Color32 {
@@ -192,52 +167,108 @@ fn mix(first: Color32, second: Color32, amount: f32) -> Color32 {
     )
 }
 
-pub fn title(ui: &mut Ui, title: &str, hero: bool) {
-    let width = ui.available_width();
-    let size = if hero {
-        (width * 0.112).clamp(40.0, 77.0)
-    } else {
-        (width * 0.082).clamp(32.0, 57.0)
-    };
-    ui.vertical_centered(|ui| {
-        ui.add(
-            Label::new(
-                RichText::new(title)
-                    .size(size)
-                    .family(egui::FontFamily::Name(HEADING.into()))
-                    .strong(),
-            )
-            .wrap(),
-        )
+pub fn navigation(ui: &mut Ui, buttons: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .inner_margin(egui::Margin::symmetric(18, 10))
+        .fill(ui.visuals().extreme_bg_color)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width().min(384.0), 36.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    buttons,
+                );
+            });
+        });
+    let edge = ui.cursor().top() - ui.spacing().item_spacing.y;
+    ui.painter().line_segment(
+        [
+            pos2(ui.max_rect().left(), edge),
+            pos2(ui.max_rect().right(), edge),
+        ],
+        ui.visuals().window_stroke,
+    );
+}
+
+pub fn hero(ui: &mut Ui, controls: impl FnOnce(&mut Ui), details: impl FnOnce(&mut Ui)) {
+    sheet(ui, |ui| {
+        if ui.available_width() >= 625.0 {
+            let width = ui.available_width() * 0.53;
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(width);
+                        controls(ui);
+                    },
+                );
+                ui.add_space(10.0);
+                ui.vertical(|ui| hero_details(ui, details));
+            });
+        } else {
+            controls(ui);
+            ui.add_space(13.0);
+            hero_details(ui, details);
+        }
     });
 }
 
+fn hero_details(ui: &mut Ui, details: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .inner_margin(16)
+        .corner_radius(10)
+        .fill(ui.visuals().extreme_bg_color)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            details(ui);
+        });
+}
+
+pub fn title(ui: &mut Ui, title: &str, hero: bool) {
+    let width = ui.available_width();
+    let size = if hero {
+        (width * 0.13).clamp(34.0, 49.0)
+    } else {
+        (width * 0.10).clamp(30.0, 38.0)
+    };
+    ui.add(
+        Label::new(
+            RichText::new(title)
+                .size(size)
+                .family(egui::FontFamily::Name(HEADING.into())),
+        )
+        .wrap(),
+    );
+}
+
+pub fn section_title(ui: &mut Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .size(18.0)
+            .family(egui::FontFamily::Name(HEADING.into())),
+    );
+}
+
 pub fn tab(ui: &mut Ui, title: &str, selected: bool, width: f32) -> Response {
+    let accent = ui.visuals().hyperlink_color;
     let text = if selected {
-        RichText::new(title).strong()
+        RichText::new(title).color(accent).strong()
     } else {
         RichText::new(title).weak()
     };
     let response = ui.add(
         egui::Button::new(text)
-            .frame_when_inactive(false)
+            .frame_when_inactive(selected)
             .selected(selected)
-            .frame(false)
-            .min_size(vec2(width, 35.0)),
+            .corner_radius(7)
+            .min_size(vec2(width, 36.0)),
     );
-    let rect = response.rect;
-    let accent = ui.visuals().hyperlink_color;
-    let line = if selected {
-        Stroke::new(2.0, accent)
-    } else {
-        ui.visuals().window_stroke
-    };
-    ui.painter()
-        .line_segment([rect.left_bottom(), rect.right_bottom()], line);
     if response.has_focus() {
         ui.painter().rect_stroke(
-            rect.shrink(1.0),
-            5,
+            response.rect.shrink(1.0),
+            6,
             Stroke::new(1.5, accent),
             StrokeKind::Inside,
         );
@@ -247,8 +278,8 @@ pub fn tab(ui: &mut Ui, title: &str, selected: bool, width: f32) -> Response {
 
 pub fn sheet<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
-        .inner_margin(16)
-        .corner_radius(12)
+        .inner_margin(20)
+        .corner_radius(13)
         .fill(ui.visuals().window_fill)
         .stroke(ui.visuals().window_stroke)
         .show(ui, |ui| {
@@ -280,8 +311,9 @@ pub fn row(ui: &mut Ui, title: &str, hint: &str, open: bool, body: impl FnOnce(&
         );
     }
     Frame::new()
-        .inner_margin(egui::Margin::symmetric(10, 5))
-        .fill(ui.visuals().window_fill.gamma_multiply(0.80))
+        .inner_margin(egui::Margin::symmetric(14, 11))
+        .corner_radius(10)
+        .fill(ui.visuals().window_fill)
         .stroke(ui.visuals().window_stroke)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -330,27 +362,35 @@ pub fn status(ui: &mut Ui, label: &str, color: Color32, filled: bool) {
 }
 
 pub fn primary(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).color(NIGHT).strong())
-        .fill(AQUA)
-        .stroke(Stroke::new(1.0, Color32::from_rgb(79, 159, 169)))
+    egui::Button::new(RichText::new(label).color(INK).strong())
+        .fill(ACCENT)
+        .stroke(Stroke::new(1.0, Color32::from_rgb(92, 178, 198)))
         .min_size(vec2(0.0, 36.0))
 }
 
 pub fn power(ui: &mut Ui, label: &str, enabled: bool, active: bool) -> Response {
-    let response = ui.add_enabled(
-        enabled,
-        egui::Button::new(RichText::new(format!("\u{2003}\u{2003} {label}")).strong())
-            .corner_radius(22)
-            .min_size(vec2(0.0, 44.0)),
-    );
+    let highlighted = enabled && !active;
+    let text = RichText::new(format!("   {label}")).strong();
+    let mut button = egui::Button::new(if highlighted { text.color(INK) } else { text })
+        .corner_radius(8)
+        .min_size(vec2(0.0, 44.0));
+    if highlighted {
+        button = button.fill(ACCENT).stroke(Stroke::new(1.0, ACCENT));
+    }
+    let response = ui.add_enabled(enabled, button);
     let center = pos2(response.rect.left() + 22.0, response.rect.center().y);
-    let color = ui.visuals().hyperlink_color;
-    let fill = if active || enabled {
-        color
+    let fill = if highlighted {
+        Color32::from_rgb(38, 104, 124)
+    } else if active || enabled {
+        ui.visuals().hyperlink_color
     } else {
         ui.visuals().weak_text_color()
     };
-    let glyph = if ui.visuals().dark_mode { NIGHT } else { SNOW };
+    let glyph = if highlighted || !ui.visuals().dark_mode {
+        Color32::WHITE
+    } else {
+        INK
+    };
     ui.painter().circle_filled(center, 13.0, fill);
     let points = (0..=18)
         .map(|i| {
@@ -369,7 +409,8 @@ pub fn meter(ui: &mut Ui, label: &str, value: &str, detail: &str, fraction: Opti
     ui.label(RichText::new(label).weak());
     ui.add(Label::new(RichText::new(value).strong().size(24.0)).wrap());
     if !detail.is_empty() {
-        ui.add(Label::new(RichText::new(detail).weak().size(12.0)).wrap());
+        ui.add(Label::new(RichText::new(detail).weak().size(12.0)).truncate())
+            .on_hover_text(detail);
     }
     if let Some(fraction) = fraction {
         ui.add(
@@ -379,4 +420,91 @@ pub fn meter(ui: &mut Ui, label: &str, value: &str, detail: &str, fraction: Opti
                 .fill(ui.visuals().hyperlink_color),
         );
     }
+}
+
+pub fn frame_times(ui: &mut Ui, series: &[f64]) {
+    ui.label(RichText::new("Время кадра").strong());
+    let (card, _) = ui.allocate_exact_size(vec2(ui.available_width(), 170.0), egui::Sense::hover());
+    let painter = ui.painter_at(card);
+    let visual = ui.visuals();
+    let accent = visual.hyperlink_color;
+    let muted = visual.weak_text_color();
+    painter.rect_filled(card, 9.0, visual.extreme_bg_color);
+    painter.rect_stroke(card, 9.0, visual.window_stroke, StrokeKind::Inside);
+
+    let chart = Rect::from_min_max(card.min + vec2(58.0, 15.0), card.max - vec2(15.0, 27.0));
+    if chart.width() <= 0.0 {
+        return;
+    }
+    let peak = series.iter().copied().fold(50.0_f64, f64::max);
+    let span: f64 = series.iter().sum();
+    let font = FontId::proportional(11.0);
+    for fraction in [0.0, 0.5, 1.0] {
+        let y = chart.bottom() - chart.height() * fraction;
+        painter.line_segment(
+            [pos2(chart.left(), y), pos2(chart.right(), y)],
+            visual.window_stroke,
+        );
+        painter.text(
+            pos2(chart.left() - 8.0, y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{:.0} мс", peak * f64::from(fraction)),
+            font.clone(),
+            muted,
+        );
+    }
+
+    painter.text(
+        chart.left_bottom() + vec2(0.0, 7.0),
+        egui::Align2::LEFT_TOP,
+        "0 с",
+        font.clone(),
+        muted,
+    );
+    painter.text(
+        chart.right_bottom() + vec2(0.0, 7.0),
+        egui::Align2::RIGHT_TOP,
+        format!("{:.1} с", span / 1000.0),
+        font,
+        muted,
+    );
+    if !span.is_finite() || span <= 0.0 {
+        return;
+    }
+
+    let bucket_count = (chart.width() as usize).max(2);
+    let mut peaks = vec![0.0_f64; bucket_count];
+    let mut elapsed = 0.0;
+    for &frame_time in series {
+        elapsed += frame_time;
+        let bucket = ((elapsed / span) * (bucket_count - 1) as f64) as usize;
+        peaks[bucket] = peaks[bucket].max(frame_time);
+    }
+    let points = peaks
+        .iter()
+        .enumerate()
+        .filter(|(_, time)| **time > 0.0)
+        .map(|(i, time)| {
+            pos2(
+                chart.left() + chart.width() * (i as f32 / (bucket_count - 1) as f32),
+                chart.bottom() - chart.height() * (*time / peak) as f32,
+            )
+        })
+        .collect::<Vec<_>>();
+    if points.len() < 2 {
+        return;
+    }
+    let mut fill = Mesh::default();
+    let tint = accent.gamma_multiply(0.20);
+    for (i, &point) in points.iter().enumerate() {
+        fill.colored_vertex(point, tint);
+        fill.colored_vertex(pos2(point.x, chart.bottom()), Color32::TRANSPARENT);
+        if i > 0 {
+            let at = (i * 2) as u32;
+            fill.add_triangle(at - 2, at, at - 1);
+            fill.add_triangle(at, at + 1, at - 1);
+        }
+    }
+    painter.add(Shape::mesh(fill));
+    painter.add(Shape::line(points, Stroke::new(1.6, accent)));
 }
