@@ -1,4 +1,4 @@
-use crate::{capture, catalog, hardware};
+use crate::{capture, catalog, hardware, watch};
 use eframe::egui::{
     self, Color32, ComboBox, Context, Frame, Label, Pos2, RichText, ScrollArea, Sense, Shape,
     Stroke, TextEdit, Ui, Vec2, ViewportBuilder, ViewportCommand, Visuals,
@@ -36,6 +36,7 @@ enum Page {
 
 enum Event {
     Inventory(Vec<catalog::Game>, Option<String>),
+    Sessions(watch::State),
     Hardware(Result<hardware::Hardware, String>),
     Usage(hardware::Usage),
     Benchmark(Result<capture::Benchmark, String>),
@@ -50,6 +51,8 @@ struct App {
     last_sample: Instant,
     inventory_pending: bool,
     inventory_error: Option<String>,
+    watch_targets: Sender<Vec<watch::Target>>,
+    sessions: Option<watch::State>,
     games: Vec<catalog::Game>,
     selected: Option<usize>,
     executable: String,
@@ -68,6 +71,13 @@ impl App {
     fn new(ctx: &Context) -> Self {
         let (sender, events) = mpsc::channel();
         let (sample, requests) = mpsc::channel::<()>();
+        let (watch_targets, targets) = mpsc::channel();
+        let (watch_sender, watch_ctx) = (sender.clone(), ctx.clone());
+        thread::spawn(move || {
+            watch::watch(targets, |state| {
+                post(&watch_sender, &watch_ctx, Event::Sessions(state))
+            });
+        });
         let (system_sender, system_ctx) = (sender.clone(), ctx.clone());
         thread::spawn(move || {
             let (mut scanner, hardware) = match hardware::Scanner::new() {
@@ -91,6 +101,8 @@ impl App {
             last_sample: Instant::now(),
             inventory_pending: false,
             inventory_error: None,
+            watch_targets,
+            sessions: None,
             games: Vec::new(),
             selected: None,
             executable: String::new(),
@@ -182,7 +194,7 @@ impl App {
         }
         let game = catalog::Game {
             name: name.to_owned(),
-            source: "Вручную".into(),
+            source: catalog::MANUAL_SOURCE.into(),
             directory: executable.parent().map(PathBuf::from).unwrap_or_default(),
             executable: Some(executable),
         };
@@ -197,7 +209,30 @@ impl App {
     }
 
     fn games(&mut self, ui: &mut Ui) {
-        ui.heading("Мои игры");
+        ui.heading("Игровой сеанс");
+        match &self.sessions {
+            None => {
+                ui.weak("Подготавливаем обнаружение игр…");
+            }
+            Some((0, _)) => {
+                ui.weak("Для обнаружения добавьте путь к игровому EXE.");
+            }
+            Some((_, Ok(sessions))) if sessions.is_empty() => {
+                ui.weak("Нет активных игровых сеансов.");
+            }
+            Some((_, Ok(sessions))) => {
+                for session in sessions {
+                    ui.label(format!("Запущена: {}", session.name));
+                }
+            }
+            Some((_, Err(error))) => {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("Обнаружение игр недоступно: {error}"),
+                );
+            }
+        }
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
             let current = self
                 .selected
@@ -255,23 +290,26 @@ impl App {
                 .hint_text(r"D:\Games\Game\Game.exe"),
         );
         ui.weak("Если путь пуст или ведёт к лаунчеру, возьмите путь запущенной игры в Диспетчере задач → «Подробности».");
-        ui.collapsing("Сохранить игру в каталоге", |ui| {
-            ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut self.manual_name).hint_text("Название"));
-                if ui
-                    .add_enabled(
-                        !self.inventory_pending && self.started.is_none(),
-                        egui::Button::new("Добавить"),
-                    )
-                    .clicked()
-                {
-                    self.save_game(ui.ctx());
+        ui.collapsing(
+            "Запомнить игру для автообнаружения",
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(TextEdit::singleline(&mut self.manual_name).hint_text("Название"));
+                    if ui
+                        .add_enabled(
+                            !self.inventory_pending && self.started.is_none(),
+                            egui::Button::new("Сохранить"),
+                        )
+                        .clicked()
+                    {
+                        self.save_game(ui.ctx());
+                    }
+                });
+                if let Some(error) = &self.manual_error {
+                    ui.label(error);
                 }
-            });
-            if let Some(error) = &self.manual_error {
-                ui.label(error);
-            }
-        });
+            },
+        );
         ui.add_space(14.0);
         ui.separator();
         ui.add_space(10.0);
@@ -433,10 +471,18 @@ impl eframe::App for App {
                                 && game.source == previous.source
                         })
                     });
+                    let targets = games
+                        .iter()
+                        .filter_map(|game| {
+                            watch::Target::new(game.name.clone(), game.confirmed_executable()?).ok()
+                        })
+                        .collect();
+                    let _ = self.watch_targets.send(targets);
                     self.games = games;
                     self.inventory_pending = false;
                     self.inventory_error = error;
                 }
+                Event::Sessions(state) => self.sessions = Some(state),
                 Event::Hardware(hardware) => self.hardware = Some(hardware),
                 Event::Usage(usage) => {
                     self.sample_pending = false;

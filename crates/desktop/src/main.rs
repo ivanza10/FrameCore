@@ -8,6 +8,8 @@ mod capture;
 mod catalog;
 #[cfg(windows)]
 mod hardware;
+#[cfg(windows)]
+mod watch;
 
 #[cfg(windows)]
 fn main() -> eframe::Result {
@@ -16,5 +18,8 @@ fn main() -> eframe::Result {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("FrameCore 0.1.0 предназначен для Windows 11.");
+    eprintln!(
+        "FrameCore {} предназначен для Windows 11.",
+        env!("CARGO_PKG_VERSION")
+    );
 }

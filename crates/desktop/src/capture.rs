@@ -1,4 +1,4 @@
-use crate::catalog::data_dir;
+use crate::{catalog::data_dir, watch};
 use framecore_metrics::{Capture, read_capture};
 use std::{
     env, fs,
@@ -9,7 +9,6 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -27,32 +26,14 @@ pub fn packaged_presentmon() -> Option<PathBuf> {
 }
 
 fn find_target(executable: &Path) -> Result<u32, String> {
-    let selected = executable.canonicalize().map_err(|err| err.to_string())?;
-    let mut system = System::new().map_err(|err| format!("Список процессов недоступен: {err}"))?;
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
-    );
-    let filename = selected
-        .file_name()
-        .ok_or("Не удалось определить имя EXE.")?;
-    let mut matches = system.processes().iter().filter_map(|(pid, process)| {
-        if !process.name().eq_ignore_ascii_case(filename) {
-            return None;
-        }
-        let path = process.exe()?;
-        let actual = path.canonicalize().ok()?;
-        // Compare file identity after Windows has resolved path aliases.
-        (actual == selected).then_some(pid.as_u32())
-    });
-    let pid = matches.next().ok_or(
-        "Процесс с этим путём EXE не найден. Запустите игру и укажите игровой EXE, который виден в Диспетчере задач."
-    )?;
-    if matches.next().is_some() {
-        return Err("Запущено несколько экземпляров игры с этим EXE.".into());
+    let target = watch::Target::new(String::new(), executable).map_err(|err| err.to_string())?;
+    let sessions =
+        watch::running(&[target]).map_err(|err| format!("Список процессов недоступен: {err}"))?;
+    match sessions.as_slice() {
+        [session] => Ok(session.pid),
+        [] => Err("Процесс с этим путём EXE не найден. Запустите игру и укажите игровой EXE, который виден в Диспетчере задач.".into()),
+        _ => Err("Запущено несколько экземпляров игры с этим EXE.".into()),
     }
-    Ok(pid)
 }
 
 pub fn run(

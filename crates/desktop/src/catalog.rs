@@ -13,6 +13,8 @@ use winreg::{
 };
 
 const TARKOV_EXE: &str = "EscapeFromTarkov.exe";
+const BATTLESTATE_SOURCE: &str = "Battlestate Games";
+pub const MANUAL_SOURCE: &str = "Вручную";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Game {
@@ -20,6 +22,16 @@ pub struct Game {
     pub source: String,
     pub directory: PathBuf,
     pub executable: Option<PathBuf>,
+}
+
+impl Game {
+    pub fn confirmed_executable(&self) -> Option<&Path> {
+        // A launcher manifest can point at a bootstrapper instead of the game.
+        match self.source.as_str() {
+            MANUAL_SOURCE | BATTLESTATE_SOURCE => self.executable.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 pub fn data_dir() -> io::Result<PathBuf> {
@@ -248,7 +260,7 @@ fn tarkov() -> Vec<Game> {
             (directory.is_absolute() && executable.is_file()).then_some(Game {
                 name: "Escape from Tarkov".into(),
                 directory,
-                source: "Battlestate Games".into(),
+                source: BATTLESTATE_SOURCE.into(),
                 executable: Some(executable),
             })
         })
