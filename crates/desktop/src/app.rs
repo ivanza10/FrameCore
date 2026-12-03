@@ -136,15 +136,16 @@ fn scan_inventory(
     notify: impl FnOnce(Event) + Send + 'static,
 ) {
     thread::spawn(move || {
-        let (games, folders, error) = catalog::discover();
-        let targets = games
+        let inventory = catalog::discover();
+        let targets = inventory
+            .games
             .iter()
             .filter_map(|game| {
                 watch::Target::new(game.name.clone(), game.confirmed_executable()?).ok()
             })
             .collect();
         let _ = watch_targets.send(targets);
-        notify(Event::Inventory(games, folders, error));
+        notify(Event::Inventory(inventory));
     });
 }
 
@@ -167,7 +168,7 @@ enum Page {
 
 enum Event {
     Tray(tray::Action),
-    Inventory(Vec<catalog::Game>, Vec<PathBuf>, Option<String>),
+    Inventory(catalog::Inventory),
     Sessions(watch::State),
     BoostStatus(boost_session::Status),
     MemorySnapshot(bool, Result<memory_check::Snapshot, String>),
@@ -267,9 +268,11 @@ struct App {
     baseline: Option<Baseline>,
     recorded_boost: RecordedBoost,
     games: Vec<catalog::Game>,
+    manual_games: Vec<catalog::Game>,
     selected: Option<usize>,
     executable: String,
     manual_name: String,
+    manual_executable: String,
     presentmon: String,
     seconds: u64,
     collect_diagnostics: bool,
@@ -337,9 +340,11 @@ impl App {
             baseline: None,
             recorded_boost: RecordedBoost::Unknown,
             games: Vec::new(),
+            manual_games: Vec::new(),
             selected: None,
             executable: String::new(),
             manual_name: String::new(),
+            manual_executable: String::new(),
             presentmon: capture::packaged_presentmon()
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
@@ -411,7 +416,7 @@ impl App {
                 });
             (executable, name)
         } else {
-            self.error = Some("Если запущена одна распознанная игра, выберите «Выбирать запущенную игру». Иначе выберите игру из списка или укажите путь к её файлу .exe.".into());
+            self.error = Some("Выберите игру из списка или укажите её .exe в разделе «Другой файл игры для этого замера». Если распознана только одна запущенная игра, FrameCore может выбрать её автоматически.".into());
             return;
         };
         let Some(presentmon) = catalog::exe_path(&self.presentmon) else {
@@ -448,8 +453,8 @@ impl App {
 
     fn save_game(&mut self, ctx: &Context) {
         let name = self.manual_name.trim();
-        let Some(executable) = catalog::exe_path(&self.executable) else {
-            self.manual_error = Some("Укажите существующий файл .exe игры в поле выше.".into());
+        let Some(executable) = catalog::exe_path(&self.manual_executable) else {
+            self.manual_error = Some("Укажите путь к существующему файлу .exe игры.".into());
             return;
         };
         if name.is_empty() {
@@ -466,6 +471,7 @@ impl App {
             Ok(()) => {
                 self.manual_error = None;
                 self.manual_name.clear();
+                self.manual_executable.clear();
                 self.refresh_games(ctx);
             }
             Err(err) => self.manual_error = Some(format!("Не удалось сохранить игру: {err}")),
@@ -503,7 +509,11 @@ impl App {
                 .selected
                 .and_then(|i| self.games.get(i))
                 .map(|g| g.name.as_str())
-                .unwrap_or("Выбирать запущенную игру");
+                .unwrap_or(if self.executable.trim().is_empty() {
+                    "Выбирать запущенную игру"
+                } else {
+                    "Файл указан вручную"
+                });
             let mut selected = self.selected;
             ComboBox::from_id_salt("games")
                 .width(300.0)
@@ -516,7 +526,13 @@ impl App {
                             format!("{}  ·  {}", game.name, game.source),
                         );
                     }
-                    ui.selectable_value(&mut selected, None, "Выбирать запущенную игру");
+                    if ui
+                        .selectable_value(&mut selected, None, "Выбирать запущенную игру")
+                        .clicked()
+                        && self.started.is_none()
+                    {
+                        self.executable.clear();
+                    }
                 });
             if self.started.is_none() && self.selected != selected {
                 if let Some(i) = selected {
@@ -528,7 +544,7 @@ impl App {
             }
             if ui
                 .add_enabled(
-                    !self.inventory_pending,
+                    !self.inventory_pending && self.started.is_none(),
                     egui::Button::new("Найти установленные игры"),
                 )
                 .clicked()
@@ -550,7 +566,8 @@ impl App {
             ui.add(Label::new(game.directory.display().to_string()).wrap());
         }
         ui.collapsing("Папки для поиска игр", |ui| {
-            ui.weak("Укажите папку с играми, которые не появились в списке. Подойдёт и папка одной игры.");
+            ui.weak(r"Вставьте путь к общей папке, например D:\games, или к папке одной игры. FrameCore проверит её и до четырёх уровней вложенных папок.");
+            ui.weak("Поиск по папкам распознаёт установки Battlestate и Unity по игровым файлам. Если игра не появилась в списке, добавьте её файл .exe вручную ниже.");
             ui.horizontal(|ui| {
                 ui.add(TextEdit::singleline(&mut self.folder_path).hint_text(r"D:\Games"));
                 if ui
@@ -572,12 +589,13 @@ impl App {
             });
             let mut remove = None;
             for folder in &self.folders {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
                             !self.inventory_pending && self.started.is_none(),
-                            egui::Button::new("Убрать из поиска"),
+                            egui::Button::new("Исключить папку"),
                         )
+                        .on_hover_text("Убирает папку из поиска FrameCore. Файлы игр остаются на диске.")
                         .clicked()
                     {
                         remove = Some(folder.clone());
@@ -598,32 +616,53 @@ impl App {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
         });
-        ui.add_space(12.0);
-        ui.label("Путь к файлу игры (.exe)");
-        ui.add_enabled(
-            self.started.is_none(),
-            TextEdit::singleline(&mut self.executable)
-                .desired_width(f32::INFINITY)
-                .hint_text(r"D:\Games\Game\Game.exe"),
-        );
-        ui.weak("Если игра не распознана, запустите её. В Диспетчере задач на вкладке «Подробности» найдите процесс игры и выберите «Открыть расположение файла».");
         ui.collapsing(
-            "Добавить игру в автообнаружение",
+            "Игры, добавленные вручную",
             |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(TextEdit::singleline(&mut self.manual_name).hint_text("Название игры"));
-                    if ui
-                        .add_enabled(
-                            !self.inventory_pending && self.started.is_none(),
-                            egui::Button::new("Запомнить игру"),
-                        )
-                        .clicked()
-                    {
-                        self.save_game(ui.ctx());
-                    }
+                ui.weak("Добавьте файл .exe самой игры, чтобы FrameCore узнавал её при запуске. Чтобы найти файл, откройте «Подробности» в Диспетчере задач, нажмите правой кнопкой на процессе игры и выберите «Открыть расположение файла».");
+                let can_edit = !self.inventory_pending && self.started.is_none();
+                ui.add_enabled_ui(can_edit, |ui| {
+                    ui.label("Путь к файлу игры (.exe)");
+                    ui.add(TextEdit::singleline(&mut self.manual_executable)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(r"D:\Games\Game\Game.exe"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(TextEdit::singleline(&mut self.manual_name).hint_text("Название игры"));
+                        if ui.button("Добавить игру").clicked() {
+                            self.save_game(ui.ctx());
+                        }
+                    });
                 });
+                if self.manual_games.is_empty() && !self.inventory_pending {
+                    ui.weak("Вручную пока не добавлено ни одной игры.");
+                }
+                let mut remove = None;
+                for (index, game) in self.manual_games.iter().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(can_edit, egui::Button::new("Убрать запись")).clicked()
+                        {
+                            remove = Some(index);
+                        }
+                        ui.strong(&game.name);
+                    });
+                    if let Some(path) = &game.executable {
+                        ui.add(Label::new(path.display().to_string()).wrap());
+                    }
+                }
+                if let Some(index) = remove {
+                    match catalog::remove_manual(&self.manual_games[index]) {
+                        Ok(()) => {
+                            self.manual_error = None;
+                            self.refresh_games(ui.ctx());
+                        }
+                        Err(err) => self.manual_error = Some(format!("Не удалось убрать запись: {err}")),
+                    }
+                }
+                if !self.manual_games.is_empty() {
+                    ui.weak("Кнопка «Убрать запись» удаляет только настройку FrameCore. Если игру также нашёл лаунчер или поиск по папкам, она останется в общем списке.");
+                }
                 if let Some(error) = &self.manual_error {
-                    ui.label(error);
+                    ui.colored_label(ui.visuals().error_fg_color, error);
                 }
             },
         );
@@ -640,6 +679,16 @@ impl App {
             "Запустите замер во время игры. FrameCore запишет FPS и интервалы между кадрами в CSV.",
         );
         ui.add_enabled_ui(self.started.is_none(), |ui| {
+            ui.collapsing("Другой файл игры для этого замера", |ui| {
+                ui.label("Путь к файлу игры (.exe)");
+                let response = ui.add(TextEdit::singleline(&mut self.executable)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(r"D:\Games\Game\Game.exe"));
+                if response.changed() {
+                    self.selected = None;
+                    self.error = None;
+                }
+            });
             ui.checkbox(
                 &mut self.collect_diagnostics,
                 "Записывать загрузку ПК и расход памяти",
@@ -1043,16 +1092,20 @@ impl eframe::App for App {
                         ctx.send_viewport_cmd(ViewportCommand::Focus);
                     }
                 }
-                Event::Inventory(games, folders, error) => {
+                Event::Inventory(catalog::Inventory {
+                    games,
+                    manual,
+                    folders,
+                    error,
+                }) => {
                     let previous = self.selected.and_then(|i| self.games.get(i));
-                    self.selected = previous.and_then(|previous| {
-                        games.iter().position(|game| {
-                            game.name == previous.name
-                                && game.directory == previous.directory
-                                && game.source == previous.source
-                        })
-                    });
+                    self.selected = previous
+                        .and_then(|previous| games.iter().position(|game| game == previous));
+                    if previous.is_some() && self.selected.is_none() {
+                        self.executable.clear();
+                    }
                     self.games = games;
+                    self.manual_games = manual;
                     self.folders = folders;
                     self.inventory_pending = false;
                     self.inventory_error = error;

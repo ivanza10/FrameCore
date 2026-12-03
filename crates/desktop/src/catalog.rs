@@ -23,7 +23,7 @@ const FOLDER_SOURCE: &str = "Папка с играми";
 const STEAM_SOURCE: &str = "Steam";
 const STEAM_REDISTRIBUTABLES: &str = "228980";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Game {
     pub name: String,
     pub source: String,
@@ -90,6 +90,12 @@ pub fn add_manual(game: Game) -> io::Result<()> {
     })
 }
 
+pub fn remove_manual(game: &Game) -> io::Result<()> {
+    update_list("games.json", |games: &mut Vec<Game>| {
+        games.retain(|entry| entry != game);
+    })
+}
+
 pub fn add_folder(text: &str) -> io::Result<()> {
     let path = Path::new(text.trim().trim_matches('"'));
     if !path.is_absolute() || !path.is_dir() || path.parent().is_none() {
@@ -129,13 +135,24 @@ pub fn exe_path(text: &str) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
-pub fn discover() -> (Vec<Game>, Vec<PathBuf>, Option<String>) {
+pub struct Inventory {
+    pub games: Vec<Game>,
+    pub manual: Vec<Game>,
+    pub folders: Vec<PathBuf>,
+    pub error: Option<String>,
+}
+
+pub fn discover() -> Inventory {
     let mut games = battlestate();
     let mut errors = Vec::new();
-    match read_list::<Game>("games.json") {
-        Ok(manual) => games.extend(manual),
-        Err(err) => errors.push(format!("Не удалось прочитать сохранённые игры: {err}")),
-    }
+    let mut manual = match read_list::<Game>("games.json") {
+        Ok(manual) => manual,
+        Err(err) => {
+            errors.push(format!("Не удалось прочитать сохранённые игры: {err}"));
+            Vec::new()
+        }
+    };
+    games.extend(manual.iter().cloned());
     games.extend(steam());
     games.extend(epic());
     let folders = match read_list::<PathBuf>("game-folders.json") {
@@ -160,8 +177,14 @@ pub fn discover() -> (Vec<Game>, Vec<PathBuf>, Option<String>) {
         known.insert(location.canonicalize().unwrap_or_else(|_| location.clone()))
     });
     games.sort_by_cached_key(|game| (game.name.to_lowercase(), game.source.clone()));
+    manual.sort_by_cached_key(|game| game.name.to_lowercase());
     let error = (!errors.is_empty()).then(|| errors.join("\n"));
-    (games, folders, error)
+    Inventory {
+        games,
+        manual,
+        folders,
+        error,
+    }
 }
 
 fn folder_game(executable: PathBuf) -> Option<Game> {
