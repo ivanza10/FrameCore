@@ -44,6 +44,7 @@ impl Target {
 pub struct Session {
     pub name: String,
     pub pid: u32,
+    pub executable: PathBuf,
     started: u64,
 }
 
@@ -117,6 +118,7 @@ pub fn running(targets: &[Target]) -> io::Result<Vec<Session>> {
             found.push(Session {
                 name: target.name.clone(),
                 pid: entry.th32ProcessID,
+                executable: actual,
                 started,
             });
         }

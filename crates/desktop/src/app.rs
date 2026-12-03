@@ -154,9 +154,37 @@ impl App {
         self.error = None;
     }
 
+    fn automatic_recording_target(&self) -> Option<&watch::Session> {
+        if self.selected.is_some() || !self.executable.trim().is_empty() {
+            return None;
+        }
+        let (_, Ok(sessions)) = self.sessions.as_ref()? else {
+            return None;
+        };
+        match sessions.as_slice() {
+            [session] => Some(session),
+            _ => None,
+        }
+    }
+
     fn start(&mut self, ctx: &Context) {
-        let Some(executable) = catalog::exe_path(&self.executable) else {
-            self.error = Some("Укажите полный путь к существующему EXE игры.".into());
+        let (executable, name) = if let Some(session) = self.automatic_recording_target() {
+            (session.executable.clone(), session.name.clone())
+        } else if let Some(executable) = catalog::exe_path(&self.executable) {
+            let name = self
+                .selected
+                .and_then(|i| self.games.get(i))
+                .map(|game| game.name.clone())
+                .unwrap_or_else(|| {
+                    executable
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            (executable, name)
+        } else {
+            self.error = Some("Выберите игру с известным EXE или укажите путь к EXE вручную. Если обнаружена одна запущенная игра, доступен автовыбор.".into());
             return;
         };
         let Some(presentmon) = catalog::exe_path(&self.presentmon) else {
@@ -167,17 +195,6 @@ impl App {
             self.error = Some("Для игры и PresentMon нужны разные файлы.".into());
             return;
         }
-        let name = self
-            .selected
-            .and_then(|i| self.games.get(i))
-            .map(|game| game.name.clone())
-            .unwrap_or_else(|| {
-                executable
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            });
         let (sender, ctx, seconds) = (self.sender.clone(), ctx.clone(), self.seconds);
         self.started = Some(Instant::now());
         self.error = None;
@@ -244,7 +261,7 @@ impl App {
                 .selected
                 .and_then(|i| self.games.get(i))
                 .map(|g| g.name.as_str())
-                .unwrap_or("Выбрать игру");
+                .unwrap_or("Автовыбор игры");
             let mut selected = self.selected;
             ComboBox::from_id_salt("games")
                 .width(300.0)
@@ -257,7 +274,7 @@ impl App {
                             format!("{}  ·  {}", game.name, game.source),
                         );
                     }
-                    ui.selectable_value(&mut selected, None, "Указать вручную");
+                    ui.selectable_value(&mut selected, None, "Автовыбор игры");
                 });
             if self.started.is_none() && self.selected != selected {
                 if let Some(i) = selected {
@@ -369,8 +386,13 @@ impl App {
         ui.separator();
         ui.add_space(10.0);
         ui.heading("Запись времени кадра");
+        if self.started.is_none()
+            && let Some(session) = self.automatic_recording_target()
+        {
+            ui.label(format!("Будет записана: {}", session.name));
+        }
         ui.weak(
-            "Запустите игру и начните запись в сопоставимой сцене. Результат сохранится в CSV.",
+            "Начните запись во время игры. При одной обнаруженной игре цель выбирается автоматически. Результат сохранится в CSV.",
         );
         ui.add_enabled_ui(self.started.is_none(), |ui| {
             ui.horizontal(|ui| {
