@@ -827,11 +827,16 @@ impl App {
         let mode = self.boost_status.as_ref().map(|status| status.mode);
         let active = mode.is_some_and(Mode::active);
         let restore = mode == Some(Mode::RestoreRequired);
+        let plan = booster::current_plan_name().unwrap_or_else(|_| "недоступна".into());
+        let preserve_cortex = crate::power_trial::is_razer_cortex_plan(&plan);
         let accent = ui.visuals().hyperlink_color;
         let muted = ui.visuals().weak_text_color();
         let warning = ui.visuals().warn_fg_color;
         let (text, color, filled) = match mode {
             None => ("Проверяем состояние Booster…", muted, false),
+            Some(Mode::Off | Mode::Waiting) if preserve_cortex => {
+                ("Схема Cortex остаётся активной", accent, false)
+            }
             Some(Mode::Off) => ("Booster выключен", muted, false),
             Some(Mode::Waiting) => ("Ждёт запуска игры", accent, false),
             Some(Mode::ActiveAutomatic) => ("Booster включён автоматически", accent, true),
@@ -849,7 +854,6 @@ impl App {
                 egui::Layout::top_down(egui::Align::Center),
                 |ui| {
                     design::status(ui, text, color, filled);
-                    let plan = booster::current_plan_name().unwrap_or_else(|_| "недоступна".into());
                     ui.add(
                         Label::new(RichText::new(format!("Схема питания · {plan}")).weak()).wrap(),
                     );
@@ -880,7 +884,9 @@ impl App {
                         if design::power(
                             ui,
                             label,
-                            active || restore || (enabled && self.started.is_none()),
+                            active
+                                || restore
+                                || (enabled && !preserve_cortex && self.started.is_none()),
                             active,
                         )
                         .clicked()
@@ -945,7 +951,7 @@ impl App {
             },
             false,
             |ui| {
-                ui.label("Booster временно включает «Высокую производительность» и восстанавливает прежнюю схему после сеанса.");
+                ui.label("Booster временно включает «Высокую производительность» и восстанавливает прежнюю схему после сеанса. Если активна Razer Cortex Power Plan, FrameCore оставляет её включённой.");
                 ui.weak("Ручной режим можно выключить кнопкой. Он также завершится через час или после закрытия последней игры, если FrameCore видел запущенные игры при включении.");
             },
         );

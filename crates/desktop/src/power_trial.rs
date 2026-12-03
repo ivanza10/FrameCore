@@ -1,3 +1,7 @@
+pub fn is_razer_cortex_plan(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("Razer Cortex Power Plan")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Recovery {
     Restore,
@@ -39,6 +43,14 @@ pub fn automatic_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_the_public_cortex_plan_name_without_matching_other_plans() {
+        assert!(is_razer_cortex_plan("Razer Cortex Power Plan"));
+        assert!(is_razer_cortex_plan("  razer cortex power plan  "));
+        assert!(!is_razer_cortex_plan("High performance"));
+        assert!(!is_razer_cortex_plan("Backup of Razer Cortex Power Plan"));
+    }
 
     #[test]
     fn boost_starts_only_after_consent_and_stops_after_the_last_game() {

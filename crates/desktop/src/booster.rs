@@ -1,6 +1,6 @@
 use crate::{
     catalog::data_dir,
-    power_trial::{Recovery, recovery},
+    power_trial::{Recovery, is_razer_cortex_plan, recovery},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,6 +29,12 @@ struct SavedPlan {
     version: u8,
     original: u128,
     applied: u128,
+}
+
+enum PlanChange {
+    Applied { original_name: String },
+    AlreadyActive,
+    PreserveCortex,
 }
 
 pub struct Booster {
@@ -94,20 +100,18 @@ impl Booster {
 
     pub fn start(&mut self, game: &str) -> bool {
         let (message, failed) = match self.apply() {
-            Ok(true) => {
-                let previous = self
-                    .pending
-                    .and_then(|plan| scheme_name(plan.original).ok())
-                    .unwrap_or_else(|| "исходная схема".into());
-                (
-                    format!(
-                        "Сеанс «{game}». Схема Windows изменена с «{previous}» на «Высокая производительность»."
-                    ),
-                    false,
-                )
-            }
-            Ok(false) => (
+            Ok(PlanChange::Applied { original_name }) => (
+                format!(
+                    "Сеанс «{game}». Схема Windows изменена с «{original_name}» на «Высокая производительность»."
+                ),
+                false,
+            ),
+            Ok(PlanChange::AlreadyActive) => (
                 "Схема высокой производительности уже активна. FrameCore ничего не менял.".into(),
+                false,
+            ),
+            Ok(PlanChange::PreserveCortex) => (
+                "Схема Razer Cortex Power Plan сохранена. FrameCore оставил её активной.".into(),
                 false,
             ),
             Err(err) => (format!("Не удалось включить Booster: {err}"), true),
@@ -142,11 +146,20 @@ impl Booster {
         }
     }
 
-    fn apply(&mut self) -> io::Result<bool> {
+    fn apply(&mut self) -> io::Result<PlanChange> {
         if self.pending.is_some() {
             return Err(io::Error::other(
                 "Сначала завершите восстановление предыдущей схемы.",
             ));
+        }
+        let original = active_scheme()?;
+        let original_name = scheme_name(original).map_err(|error| {
+            io::Error::other(format!(
+                "Не удалось прочитать название активной схемы. {error}"
+            ))
+        })?;
+        if is_razer_cortex_plan(&original_name) {
+            return Ok(PlanChange::PreserveCortex);
         }
         let mut power = SYSTEM_POWER_STATUS::default();
         // Windows fills the power-status structure, including whether AC is connected.
@@ -155,9 +168,8 @@ impl Booster {
                 "Подключите компьютер к сети, чтобы включить Booster.",
             ));
         }
-        let original = active_scheme()?;
         if original == HIGH_PERFORMANCE {
-            return Ok(false);
+            return Ok(PlanChange::AlreadyActive);
         }
         scheme_name(HIGH_PERFORMANCE).map_err(|err| {
             io::Error::other(format!(
@@ -190,7 +202,7 @@ impl Booster {
             if active_scheme()? != plan.applied {
                 return Err(io::Error::other("Windows не подтвердила смену схемы."));
             }
-            Ok(true)
+            Ok(PlanChange::Applied { original_name })
         })();
         if result.is_err() {
             self.restore();
