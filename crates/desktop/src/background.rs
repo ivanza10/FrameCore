@@ -22,7 +22,50 @@ use winreg::{
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "FrameCore";
+const SETTINGS_KEY: &str = r"Software\FrameCore";
+const WINDOW_BEHAVIOR: &str = "WindowBehavior";
+const MINIMIZE_TO_TRAY: u32 = 1;
+const CLOSE_TO_TRAY: u32 = 2;
 pub const START_IN_TRAY: &str = "--tray";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WindowBehavior {
+    pub minimize_to_tray: bool,
+    pub close_to_tray: bool,
+}
+
+impl Default for WindowBehavior {
+    fn default() -> Self {
+        Self {
+            minimize_to_tray: false,
+            close_to_tray: true,
+        }
+    }
+}
+
+impl WindowBehavior {
+    pub fn load() -> io::Result<Self> {
+        let value = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(SETTINGS_KEY, KEY_READ)
+            .and_then(|key| key.get_value::<u32, _>(WINDOW_BEHAVIOR));
+        match value {
+            Ok(value) => Ok(Self {
+                minimize_to_tray: value & MINIMIZE_TO_TRAY != 0,
+                close_to_tray: value & CLOSE_TO_TRAY != 0,
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn save(self) -> io::Result<()> {
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey_with_flags(SETTINGS_KEY, KEY_SET_VALUE)?;
+        let value = u32::from(self.minimize_to_tray) * MINIMIZE_TO_TRAY
+            + u32::from(self.close_to_tray) * CLOSE_TO_TRAY;
+        key.set_value(WINDOW_BEHAVIOR, &value)
+    }
+}
 
 pub struct Instance {
     _mutex: OwnedHandle,

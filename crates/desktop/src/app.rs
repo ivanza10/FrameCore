@@ -255,6 +255,8 @@ struct App {
     watch_targets: Sender<Vec<watch::Target>>,
     tray: Result<tray::Tray, String>,
     window_hidden: bool,
+    window_behavior: background::WindowBehavior,
+    window_behavior_error: Option<String>,
     exit_requested: bool,
     startup_error: Option<String>,
     exit_message: bool,
@@ -311,6 +313,8 @@ impl App {
                 post(&system_sender, &system_ctx, Event::Usage(scanner.sample()));
             }
         });
+        let window_behavior = background::WindowBehavior::load();
+        let window_behavior_error = window_behavior.as_ref().err().map(ToString::to_string);
         let mut app = Self {
             page: Page::Games,
             startup_events,
@@ -327,6 +331,8 @@ impl App {
             watch_targets,
             tray,
             window_hidden: false,
+            window_behavior: window_behavior.unwrap_or_default(),
+            window_behavior_error,
             exit_requested: false,
             startup_error,
             exit_message: false,
@@ -849,9 +855,10 @@ impl App {
         use boost_session::{Command, Mode};
 
         ui.heading("Game Booster");
-        ui.collapsing("Запуск FrameCore вместе с Windows", |ui| {
-            self.startup_settings(ui)
-        });
+        ui.collapsing(
+            "Настройки окна и автозапуска",
+            |ui| self.window_and_startup_settings(ui),
+        );
         ui.add_space(8.0);
         ui.weak("Booster временно включает схему питания «Высокая производительность». Чтобы проверить результат, сравните замеры FPS с Booster и без него.");
         if let Ok(name) = booster::current_plan_name() {
@@ -922,7 +929,7 @@ impl App {
         self.memory_check(ui);
     }
 
-    fn startup_settings(&mut self, ui: &mut Ui) {
+    fn window_and_startup_settings(&mut self, ui: &mut Ui) {
         if let Err(error) = &self.tray {
             ui.colored_label(
                 ui.visuals().error_fg_color,
@@ -930,6 +937,32 @@ impl App {
             );
             return;
         }
+        let mut behavior = self.window_behavior;
+        ui.checkbox(
+            &mut behavior.minimize_to_tray,
+            "Убирать окно в трей при сворачивании",
+        );
+        ui.checkbox(
+            &mut behavior.close_to_tray,
+            "Оставлять FrameCore в трее при закрытии окна",
+        );
+        if behavior != self.window_behavior {
+            match behavior.save() {
+                Ok(()) => {
+                    self.window_behavior = behavior;
+                    self.window_behavior_error = None;
+                }
+                Err(error) => self.window_behavior_error = Some(error.to_string()),
+            }
+        }
+        if let Some(error) = &self.window_behavior_error {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Не удалось прочитать или сохранить настройки окна: {error}"),
+            );
+        }
+        ui.weak("Без первой галочки свёрнутое окно остаётся на панели задач. Без второй галочки крестик завершает работу FrameCore.");
+        ui.separator();
         match background::startup() {
             Ok(status) => {
                 let info = match status {
@@ -965,7 +998,7 @@ impl App {
                 ui.colored_label(ui.visuals().error_fg_color, err.to_string());
             }
         }
-        ui.weak("При сворачивании или закрытии окна FrameCore продолжит работать в фоне. Чтобы завершить работу, выберите «Выйти» в меню значка FrameCore рядом с часами.");
+        ui.weak("Если окно в трее, завершить работу можно через «Выйти» в меню значка FrameCore рядом с часами.");
         if let Some(error) = &self.startup_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -1151,7 +1184,12 @@ impl eframe::App for App {
                 i.viewport().close_requested(),
             )
         });
-        if self.tray.is_ok() && !self.exit_requested && (closing || minimized) {
+        let send_to_tray = if closing {
+            self.window_behavior.close_to_tray
+        } else {
+            minimized && self.window_behavior.minimize_to_tray
+        };
+        if self.tray.is_ok() && !self.exit_requested && send_to_tray {
             if closing {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
@@ -1161,6 +1199,7 @@ impl eframe::App for App {
             }
         } else if closing && self.started.is_some() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.exit_message = true;
         }
         if !minimized
             && !self.window_hidden
