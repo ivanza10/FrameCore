@@ -20,6 +20,7 @@ use winreg::{
 const BATTLESTATE_SOURCE: &str = "Battlestate Games";
 pub const MANUAL_SOURCE: &str = "Вручную";
 const FOLDER_SOURCE: &str = "Папка с играми";
+const STEAM_SOURCE: &str = "Steam";
 const STEAM_REDISTRIBUTABLES: &str = "228980";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -34,7 +35,9 @@ impl Game {
     pub fn confirmed_executable(&self) -> Option<&Path> {
         // A launcher manifest can point at a bootstrapper instead of the game.
         match self.source.as_str() {
-            MANUAL_SOURCE | BATTLESTATE_SOURCE | FOLDER_SOURCE => self.executable.as_deref(),
+            MANUAL_SOURCE | BATTLESTATE_SOURCE | FOLDER_SOURCE | STEAM_SOURCE => {
+                self.executable.as_deref()
+            }
             _ => None,
         }
     }
@@ -266,11 +269,12 @@ fn steam() -> Vec<Game> {
                 return None;
             };
             let directory = path.parent()?.join("common").join(leaf);
+            let executable = game_folders::known_steam_executable(app_id, &directory);
             directory.is_dir().then_some(Game {
                 name,
                 directory,
-                source: "Steam".into(),
-                executable: None,
+                source: STEAM_SOURCE.into(),
+                executable,
             })
         })
         .collect()

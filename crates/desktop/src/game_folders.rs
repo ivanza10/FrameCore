@@ -28,6 +28,15 @@ pub fn battlestate_name(executable: &OsStr) -> Option<&'static str> {
         .map(|(name, _, _)| *name)
 }
 
+pub fn known_steam_executable(app_id: &str, directory: &Path) -> Option<PathBuf> {
+    let relative = match app_id {
+        "570" => "game/bin/win64/dota2.exe",
+        _ => return None,
+    };
+    let executable = directory.join(relative);
+    executable.is_file().then_some(executable)
+}
+
 pub fn find_executables(root: &Path) -> Vec<PathBuf> {
     let mut pending = VecDeque::from([(root.to_path_buf(), 0)]);
     let mut executables = Vec::new();
@@ -98,6 +107,22 @@ fn is_link(entry: &DirEntry) -> bool {
 mod tests {
     use super::*;
     use std::{fs::File, io};
+
+    #[test]
+    fn resolves_the_steam_dota_player_in_its_library() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("steamapps/common/dota 2 beta");
+        let binary_dir = directory.join("game/bin/win64");
+        fs::create_dir_all(&binary_dir)?;
+        File::create(binary_dir.join("dota2cfg.exe"))?;
+        assert_eq!(known_steam_executable("570", &directory), None);
+
+        let player = binary_dir.join("dota2.exe");
+        File::create(&player)?;
+        assert_eq!(known_steam_executable("570", &directory), Some(player));
+        assert_eq!(known_steam_executable("9999", &directory), None);
+        Ok(())
+    }
 
     #[test]
     fn finds_both_battlestate_titles_and_unity_player_without_helpers() -> io::Result<()> {
