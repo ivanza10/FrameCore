@@ -13,6 +13,8 @@ mod capture;
 #[cfg(windows)]
 mod catalog;
 #[cfg(windows)]
+mod design;
+#[cfg(windows)]
 mod diagnostics;
 #[cfg(any(windows, test))]
 mod game_folders;

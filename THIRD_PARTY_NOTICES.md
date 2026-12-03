@@ -12,3 +12,5 @@
 | PresentMon CLI 2.6.0 x64 | Отдельный официальный EXE. MIT, Copyright Intel Corporation. Лицензия и сторонние уведомления из тега v2.6.0 вложены в портативную поставку. [Релиз](https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.0) |
 
 Официальный SHA-256 EXE PresentMon 2.6.0 x64 из GitHub Release API: `b2a706bc6ad475749e3b7e3409263aa1e6906d45bdcf993f6dbc0f660188f1af`.
+
+Интерфейс использует установленные в Windows шрифты Segoe UI и Segoe UI Semibold, если их файлы доступны. Эти шрифты не входят в ZIP. В остальных случаях используются встроенные шрифты egui.
