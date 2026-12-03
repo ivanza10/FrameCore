@@ -5,7 +5,11 @@ use eframe::egui::{
 };
 use std::{
     path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -62,7 +66,9 @@ struct App {
     manual_name: String,
     presentmon: String,
     seconds: u64,
+    collect_diagnostics: bool,
     started: Option<Instant>,
+    cancel: Arc<AtomicBool>,
     result: Option<capture::Benchmark>,
     error: Option<String>,
     manual_error: Option<String>,
@@ -117,7 +123,9 @@ impl App {
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
             seconds: 60,
+            collect_diagnostics: false,
             started: None,
+            cancel: Arc::new(AtomicBool::new(false)),
             result: None,
             error: None,
             manual_error: None,
@@ -196,11 +204,21 @@ impl App {
             return;
         }
         let (sender, ctx, seconds) = (self.sender.clone(), ctx.clone(), self.seconds);
+        let collect_diagnostics = self.collect_diagnostics;
+        self.cancel.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.cancel);
         self.started = Some(Instant::now());
         self.error = None;
         self.result = None;
         thread::spawn(move || {
-            let result = capture::run(name, executable, presentmon, seconds);
+            let result = capture::run(
+                name,
+                executable,
+                presentmon,
+                seconds,
+                collect_diagnostics,
+                &cancel,
+            );
             post(&sender, &ctx, Event::Benchmark(result));
         });
     }
@@ -395,6 +413,10 @@ impl App {
             "Начните запись во время игры. При одной обнаруженной игре цель выбирается автоматически. Результат сохранится в CSV.",
         );
         ui.add_enabled_ui(self.started.is_none(), |ui| {
+            ui.checkbox(
+                &mut self.collect_diagnostics,
+                "Снять нагрузку ПК вместе с FPS",
+            );
             ui.horizontal(|ui| {
                 ui.label("Длительность");
                 ComboBox::from_id_salt("duration")
@@ -419,9 +441,18 @@ impl App {
         });
         if let Some(started) = self.started {
             let seconds = started.elapsed().as_secs_f32();
+            let stopping = self.cancel.load(Ordering::Relaxed);
+            if ui
+                .add_enabled(!stopping, egui::Button::new("Остановить запись"))
+                .clicked()
+            {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
             ui.add(
                 egui::ProgressBar::new((seconds / self.seconds as f32).min(1.0)).text(
-                    if seconds < self.seconds as f32 {
+                    if stopping {
+                        "Запись останавливается…"
+                    } else if seconds < self.seconds as f32 {
                         "Идёт запись"
                     } else {
                         "Обработка CSV"
@@ -497,15 +528,16 @@ impl App {
                 ui.weak("Счётчики GPU недоступны.");
             }
             for gpu in &usage.gpus {
-                let load = gpu
-                    .usage
-                    .map_or_else(|| "загрузка недоступна".into(), |n| format!("{n:.0}%"));
+                let load = gpu.usage.map_or_else(
+                    || "загрузка недоступна".into(),
+                    |n| format!("{n:.0}% суммарно по движкам"),
+                );
                 let memory = |bytes: Option<u64>| bytes.map_or_else(|| "—".into(), hardware::gib);
                 ui.label(format!(
-                    "{} · {} · VRAM {} / {} ГиБ",
+                    "{} · {} · VRAM FrameCore {} ГиБ · VRAM адаптера {} ГиБ",
                     gpu.name,
                     load,
-                    memory(gpu.vram_used),
+                    memory(gpu.framecore_vram_used),
                     memory(gpu.vram_total)
                 ));
             }
@@ -569,6 +601,7 @@ impl eframe::App for App {
                 }
                 Event::Benchmark(result) => {
                     self.started = None;
+                    self.collect_diagnostics = false;
                     match result {
                         Ok(result) => self.result = Some(result),
                         Err(error) => self.error = Some(error),
@@ -653,6 +686,24 @@ fn rows(ui: &mut Ui, title: &str, rows: &[String]) {
 
 fn show_result(ui: &mut Ui, result: &capture::Benchmark) {
     let data = &result.capture;
+    if result.cancelled {
+        ui.weak("Запись остановлена досрочно. Ниже показан собранный отрезок.");
+    }
+    if let Some(diagnostics) = &result.diagnostics {
+        match diagnostics {
+            Ok(path) => {
+                ui.label("Снимки нагрузки ПК");
+                ui.add(
+                    Label::new(path.display().to_string())
+                        .wrap()
+                        .selectable(true),
+                );
+            }
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, format!("Нагрузка ПК: {error}"));
+            }
+        }
+    }
     let metric = |fps: Option<f64>| fps.map_or_else(|| "—".into(), |n| format!("{n:.1}"));
     ui.add_space(12.0);
     ui.label(RichText::new(&result.name).strong());

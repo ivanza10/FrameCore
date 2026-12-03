@@ -45,7 +45,7 @@ pub struct Gpu {
     pub name: String,
     pub usage: Option<f32>,
     pub vram_total: Option<u64>,
-    pub vram_used: Option<u64>,
+    pub framecore_vram_used: Option<u64>,
 }
 
 pub struct Scanner {
@@ -132,7 +132,7 @@ impl Scanner {
                     name: gpu.model().unwrap_or("Графический адаптер").to_owned(),
                     usage: gpu.usage(),
                     vram_total: gpu.total_memory(),
-                    vram_used: gpu.used_memory(),
+                    framecore_vram_used: gpu.used_memory(),
                 })
                 .collect(),
         }

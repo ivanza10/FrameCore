@@ -95,6 +95,14 @@ mod tests {
     }
 
     #[test]
+    fn capture_with_qpc_timestamps_preserves_fps_metrics() {
+        let input = "\u{feff}Application,ProcessID,SwapChainAddress,msBetweenPresents,QPCTime\nGame.exe,8,main,15,912300001\nGame.exe,8,main,25,912550001\n";
+        let result = read_capture(input.as_bytes(), 8).unwrap();
+        assert_eq!(result.frames_ms, [15.0, 25.0]);
+        assert_eq!(result.average_fps, 50.0);
+    }
+
+    #[test]
     fn distinguishes_bad_schema_from_empty_capture() {
         assert!(
             read_capture("PID,Time\n".as_bytes(), 1)
