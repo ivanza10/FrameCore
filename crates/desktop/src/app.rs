@@ -126,7 +126,7 @@ pub fn run() -> eframe::Result {
         Box::new(move |cc| {
             let _ = wake.set(cc.egui_ctx.clone());
             cc.egui_ctx.set_visuals(Visuals::dark());
-            Ok(Box::new(App::new(&cc.egui_ctx, background)))
+            Ok(Box::new(App::new(background)))
         }),
     )
 }
@@ -164,6 +164,7 @@ enum Page {
     Games,
     Booster,
     System,
+    Settings,
 }
 
 enum Event {
@@ -244,7 +245,7 @@ struct App {
     startup_events: VecDeque<Event>,
     events: Receiver<Event>,
     sender: Sender<Event>,
-    sample: Sender<()>,
+    sample: Option<Sender<()>>,
     sample_pending: bool,
     last_sample: Instant,
     inventory_pending: bool,
@@ -288,7 +289,7 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &Context, background: Background) -> Self {
+    fn new(background: Background) -> Self {
         let Background {
             startup_events,
             sender,
@@ -298,29 +299,14 @@ impl App {
             booster,
             startup_error,
         } = background;
-        let (sample, requests) = mpsc::channel::<()>();
-        let (system_sender, system_ctx) = (sender.clone(), ctx.clone());
-        thread::spawn(move || {
-            let (mut scanner, hardware) = match hardware::Scanner::new() {
-                Ok(pair) => pair,
-                Err(error) => {
-                    post(&system_sender, &system_ctx, Event::Hardware(Err(error)));
-                    return;
-                }
-            };
-            post(&system_sender, &system_ctx, Event::Hardware(Ok(hardware)));
-            while requests.recv().is_ok() {
-                post(&system_sender, &system_ctx, Event::Usage(scanner.sample()));
-            }
-        });
         let window_behavior = background::WindowBehavior::load();
         let window_behavior_error = window_behavior.as_ref().err().map(ToString::to_string);
-        let mut app = Self {
+        Self {
             page: Page::Games,
             startup_events,
             events,
             sender,
-            sample,
+            sample: None,
             sample_pending: false,
             last_sample: Instant::now(),
             inventory_pending: true,
@@ -363,9 +349,7 @@ impl App {
             manual_error: None,
             hardware: None,
             usage: None,
-        };
-        app.request_sample();
-        app
+        }
     }
 
     fn refresh_games(&mut self, ctx: &Context) {
@@ -376,10 +360,29 @@ impl App {
         });
     }
 
-    fn request_sample(&mut self) {
-        if !self.sample_pending && self.sample.send(()).is_ok() {
-            self.sample_pending = true;
+    fn request_sample(&mut self, ctx: &Context) {
+        if self.sample_pending || matches!(self.hardware, Some(Err(_))) {
+            return;
         }
+        let sample = self.sample.get_or_insert_with(|| {
+            let (sample, requests) = mpsc::channel::<()>();
+            let (system_sender, system_ctx) = (self.sender.clone(), ctx.clone());
+            thread::spawn(move || {
+                let (mut scanner, hardware) = match hardware::Scanner::new() {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        post(&system_sender, &system_ctx, Event::Hardware(Err(error)));
+                        return;
+                    }
+                };
+                post(&system_sender, &system_ctx, Event::Hardware(Ok(hardware)));
+                while requests.recv().is_ok() {
+                    post(&system_sender, &system_ctx, Event::Usage(scanner.sample()));
+                }
+            });
+            sample
+        });
+        self.sample_pending = sample.send(()).is_ok();
     }
 
     fn select(&mut self, index: usize) {
@@ -426,7 +429,7 @@ impl App {
             return;
         };
         let Some(presentmon) = catalog::exe_path(&self.presentmon) else {
-            self.error = Some("Не найден файл для записи FPS. Укажите путь к PresentMon в дополнительных настройках.".into());
+            self.error = Some("Не найден файл для записи FPS. Укажите путь к PresentMon в разделе «Настройки» → «Запись FPS».".into());
             return;
         };
         if executable == presentmon {
@@ -491,7 +494,7 @@ impl App {
                 ui.weak("Проверяем, какие игры запущены…");
             }
             Some((0, _)) => {
-                ui.weak("Добавьте папку с играми или укажите файл .exe игры.");
+                ui.weak("Добавьте папку или файл игры через кнопку «Настроить поиск игр».");
             }
             Some((_, Ok(sessions))) if sessions.is_empty() => {
                 ui.weak("Запущенных игр не обнаружено.");
@@ -566,112 +569,14 @@ impl App {
         } else if self.inventory_pending {
             ui.weak("Ищем установленные игры…");
         } else if self.games.is_empty() {
-            ui.weak("Установленные игры не найдены. Добавьте папку с играми или укажите файл .exe игры.");
+            ui.weak("Установленные игры не найдены. Проверьте настройки поиска игр.");
         }
         if let Some(game) = self.selected.and_then(|i| self.games.get(i)) {
             ui.add(Label::new(game.directory.display().to_string()).wrap());
         }
-        ui.collapsing("Папки для поиска игр", |ui| {
-            ui.weak(r"Вставьте путь к общей папке, например D:\games, или к папке одной игры. FrameCore проверит её и до четырёх уровней вложенных папок.");
-            ui.weak("Поиск по папкам распознаёт установки Battlestate и Unity по игровым файлам. Если игра не появилась в списке, добавьте её файл .exe вручную ниже.");
-            ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut self.folder_path).hint_text(r"D:\Games"));
-                if ui
-                    .add_enabled(
-                        !self.inventory_pending && self.started.is_none(),
-                        egui::Button::new("Добавить папку"),
-                    )
-                    .clicked()
-                {
-                    match catalog::add_folder(&self.folder_path) {
-                        Ok(()) => {
-                            self.folder_path.clear();
-                            self.folder_error = None;
-                            self.refresh_games(ui.ctx());
-                        }
-                        Err(err) => self.folder_error = Some(err.to_string()),
-                    }
-                }
-            });
-            let mut remove = None;
-            for folder in &self.folders {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            !self.inventory_pending && self.started.is_none(),
-                            egui::Button::new("Исключить папку"),
-                        )
-                        .on_hover_text("Убирает папку из поиска FrameCore. Файлы игр остаются на диске.")
-                        .clicked()
-                    {
-                        remove = Some(folder.clone());
-                    }
-                    ui.add(Label::new(folder.display().to_string()).wrap());
-                });
-            }
-            if let Some(folder) = remove {
-                match catalog::remove_folder(&folder) {
-                    Ok(()) => {
-                        self.folder_error = None;
-                        self.refresh_games(ui.ctx());
-                    }
-                    Err(err) => self.folder_error = Some(err.to_string()),
-                }
-            }
-            if let Some(error) = &self.folder_error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-        });
-        ui.collapsing(
-            "Игры, добавленные вручную",
-            |ui| {
-                ui.weak("Добавьте файл .exe самой игры, чтобы FrameCore узнавал её при запуске. Чтобы найти файл, откройте «Подробности» в Диспетчере задач, нажмите правой кнопкой на процессе игры и выберите «Открыть расположение файла».");
-                let can_edit = !self.inventory_pending && self.started.is_none();
-                ui.add_enabled_ui(can_edit, |ui| {
-                    ui.label("Путь к файлу игры (.exe)");
-                    ui.add(TextEdit::singleline(&mut self.manual_executable)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(r"D:\Games\Game\Game.exe"));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(TextEdit::singleline(&mut self.manual_name).hint_text("Название игры"));
-                        if ui.button("Добавить игру").clicked() {
-                            self.save_game(ui.ctx());
-                        }
-                    });
-                });
-                if self.manual_games.is_empty() && !self.inventory_pending {
-                    ui.weak("Вручную пока не добавлено ни одной игры.");
-                }
-                let mut remove = None;
-                for (index, game) in self.manual_games.iter().enumerate() {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(can_edit, egui::Button::new("Убрать запись")).clicked()
-                        {
-                            remove = Some(index);
-                        }
-                        ui.strong(&game.name);
-                    });
-                    if let Some(path) = &game.executable {
-                        ui.add(Label::new(path.display().to_string()).wrap());
-                    }
-                }
-                if let Some(index) = remove {
-                    match catalog::remove_manual(&self.manual_games[index]) {
-                        Ok(()) => {
-                            self.manual_error = None;
-                            self.refresh_games(ui.ctx());
-                        }
-                        Err(err) => self.manual_error = Some(format!("Не удалось убрать запись: {err}")),
-                    }
-                }
-                if !self.manual_games.is_empty() {
-                    ui.weak("Кнопка «Убрать запись» удаляет только настройку FrameCore. Если игру также нашёл лаунчер или поиск по папкам, она останется в общем списке.");
-                }
-                if let Some(error) = &self.manual_error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-            },
-        );
+        if ui.button("Настроить поиск игр").clicked() {
+            self.page = Page::Settings;
+        }
         ui.add_space(14.0);
         ui.separator();
         ui.add_space(10.0);
@@ -716,10 +621,6 @@ impl App {
                 if ui.button("Начать замер").clicked() {
                     self.start(ui.ctx());
                 }
-            });
-            ui.collapsing("Дополнительные настройки замера", |ui| {
-                ui.label("Файл PresentMon для записи FPS");
-                ui.add(TextEdit::singleline(&mut self.presentmon).desired_width(f32::INFINITY));
             });
         });
         if let Some(started) = self.started {
@@ -855,11 +756,6 @@ impl App {
         use boost_session::{Command, Mode};
 
         ui.heading("Game Booster");
-        ui.collapsing(
-            "Настройки окна и автозапуска",
-            |ui| self.window_and_startup_settings(ui),
-        );
-        ui.add_space(8.0);
         ui.weak("Booster временно включает схему питания «Высокая производительность». Чтобы проверить результат, сравните замеры FPS с Booster и без него.");
         if let Ok(name) = booster::current_plan_name() {
             ui.label(format!("Текущая схема питания — {name}"));
@@ -880,20 +776,6 @@ impl App {
             ui.colored_label(Color32::from_rgb(46, 159, 92), RichText::new(text).strong());
         } else {
             ui.label(RichText::new(text).strong());
-        }
-
-        let mut automatic = status.automatic;
-        if ui
-            .add_enabled(
-                status.mode != Mode::Unavailable && self.started.is_none(),
-                egui::Checkbox::new(
-                    &mut automatic,
-                    "Включать Booster при запуске обнаруженной игры",
-                ),
-            )
-            .changed()
-        {
-            let _ = self.booster.input.send(Command::SetAutomatic(automatic));
         }
 
         if status.mode.active() || status.mode == Mode::RestoreRequired {
@@ -927,6 +809,158 @@ impl App {
         }
         ui.separator();
         self.memory_check(ui);
+    }
+
+    fn settings(&mut self, ui: &mut Ui) {
+        ui.heading("Настройки");
+        ui.collapsing("Окно и автозапуск", |ui| {
+            self.window_and_startup_settings(ui)
+        });
+        ui.collapsing("Оформление", |ui| {
+            let dark = ui.visuals().dark_mode;
+            let mut selected_dark = dark;
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut selected_dark, true, "Тёмная тема");
+                ui.selectable_value(&mut selected_dark, false, "Светлая тема");
+            });
+            if selected_dark != dark {
+                ui.ctx().set_visuals(if selected_dark {
+                    Visuals::dark()
+                } else {
+                    Visuals::light()
+                });
+            }
+        });
+        ui.collapsing("Папки для поиска игр", |ui| {
+            ui.weak(r"Вставьте путь к общей папке, например D:\games, или к папке одной игры. FrameCore проверит её и до четырёх уровней вложенных папок.");
+            ui.weak("Поиск по папкам распознаёт установки Battlestate и Unity по игровым файлам. Если игра не появилась в списке, добавьте её файл .exe вручную ниже.");
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut self.folder_path).hint_text(r"D:\Games"));
+                if ui
+                    .add_enabled(
+                        !self.inventory_pending && self.started.is_none(),
+                        egui::Button::new("Добавить папку"),
+                    )
+                    .clicked()
+                {
+                    match catalog::add_folder(&self.folder_path) {
+                        Ok(()) => {
+                            self.folder_path.clear();
+                            self.folder_error = None;
+                            self.refresh_games(ui.ctx());
+                        }
+                        Err(err) => self.folder_error = Some(err.to_string()),
+                    }
+                }
+            });
+            let mut remove = None;
+            for folder in &self.folders {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.inventory_pending && self.started.is_none(),
+                            egui::Button::new("Исключить папку"),
+                        )
+                        .on_hover_text("Убирает папку из поиска FrameCore. Файлы игр остаются на диске.")
+                        .clicked()
+                    {
+                        remove = Some(folder.clone());
+                    }
+                    ui.add(Label::new(folder.display().to_string()).wrap());
+                });
+            }
+            if let Some(folder) = remove {
+                match catalog::remove_folder(&folder) {
+                    Ok(()) => {
+                        self.folder_error = None;
+                        self.refresh_games(ui.ctx());
+                    }
+                    Err(err) => self.folder_error = Some(err.to_string()),
+                }
+            }
+            if let Some(error) = &self.folder_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        });
+        ui.collapsing(
+            "Игры, добавленные вручную",
+            |ui| {
+                ui.weak("Добавьте файл .exe самой игры, чтобы FrameCore узнавал её при запуске. Чтобы найти файл, откройте «Подробности» в Диспетчере задач, нажмите правой кнопкой на процессе игры и выберите «Открыть расположение файла».");
+                let can_edit = !self.inventory_pending && self.started.is_none();
+                ui.add_enabled_ui(can_edit, |ui| {
+                    ui.label("Путь к файлу игры (.exe)");
+                    ui.add(TextEdit::singleline(&mut self.manual_executable)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(r"D:\Games\Game\Game.exe"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(TextEdit::singleline(&mut self.manual_name).hint_text("Название игры"));
+                        if ui.button("Добавить игру").clicked() {
+                            self.save_game(ui.ctx());
+                        }
+                    });
+                });
+                if self.manual_games.is_empty() && !self.inventory_pending {
+                    ui.weak("Вручную пока не добавлено ни одной игры.");
+                }
+                let mut remove = None;
+                for (index, game) in self.manual_games.iter().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(can_edit, egui::Button::new("Убрать запись")).clicked()
+                        {
+                            remove = Some(index);
+                        }
+                        ui.strong(&game.name);
+                    });
+                    if let Some(path) = &game.executable {
+                        ui.add(Label::new(path.display().to_string()).wrap());
+                    }
+                }
+                if let Some(index) = remove {
+                    match catalog::remove_manual(&self.manual_games[index]) {
+                        Ok(()) => {
+                            self.manual_error = None;
+                            self.refresh_games(ui.ctx());
+                        }
+                        Err(err) => self.manual_error = Some(format!("Не удалось убрать запись: {err}")),
+                    }
+                }
+                if !self.manual_games.is_empty() {
+                    ui.weak("Кнопка «Убрать запись» удаляет только настройку FrameCore. Если игру также нашёл лаунчер или поиск по папкам, она останется в общем списке.");
+                }
+                if let Some(error) = &self.manual_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            },
+        );
+        ui.collapsing("Booster", |ui| {
+            if let Some(status) = &self.boost_status {
+                let mut automatic = status.automatic;
+                if ui
+                    .add_enabled(
+                        status.mode != boost_session::Mode::Unavailable && self.started.is_none(),
+                        egui::Checkbox::new(
+                            &mut automatic,
+                            "Включать Booster при запуске обнаруженной игры",
+                        ),
+                    )
+                    .changed()
+                {
+                    let _ = self
+                        .booster
+                        .input
+                        .send(boost_session::Command::SetAutomatic(automatic));
+                }
+            } else {
+                ui.weak("Проверяем состояние Booster…");
+            }
+        });
+        ui.collapsing("Запись FPS", |ui| {
+            ui.label("Файл PresentMon для записи FPS");
+            ui.add_enabled(
+                self.started.is_none(),
+                TextEdit::singleline(&mut self.presentmon).desired_width(f32::INFINITY),
+            );
+        });
     }
 
     fn window_and_startup_settings(&mut self, ui: &mut Ui) {
@@ -1162,7 +1196,12 @@ impl eframe::App for App {
                         Err(error) => self.memory_error = Some(error),
                     }
                 }
-                Event::Hardware(hardware) => self.hardware = Some(hardware),
+                Event::Hardware(hardware) => {
+                    if hardware.is_err() {
+                        self.sample_pending = false;
+                    }
+                    self.hardware = Some(hardware);
+                }
                 Event::Usage(usage) => {
                     self.sample_pending = false;
                     self.last_sample = Instant::now();
@@ -1204,9 +1243,9 @@ impl eframe::App for App {
         if !minimized
             && !self.window_hidden
             && self.page == Page::System
-            && self.last_sample.elapsed() >= hardware::SAMPLE_INTERVAL
+            && (self.sample.is_none() || self.last_sample.elapsed() >= hardware::SAMPLE_INTERVAL)
         {
-            self.request_sample();
+            self.request_sample(ctx);
         }
     }
 
@@ -1215,29 +1254,13 @@ impl eframe::App for App {
             .inner_margin(20)
             .fill(ui.visuals().panel_fill)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("FrameCore").size(24.0).strong());
                     ui.add_space(18.0);
                     ui.selectable_value(&mut self.page, Page::Games, "Игры и замеры FPS");
                     ui.selectable_value(&mut self.page, Page::Booster, "Booster");
                     ui.selectable_value(&mut self.page, Page::System, "Система");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(if ui.visuals().dark_mode {
-                                "Включить светлую тему"
-                            } else {
-                                "Включить тёмную тему"
-                            })
-                            .clicked()
-                        {
-                            let visuals = if ui.visuals().dark_mode {
-                                Visuals::light()
-                            } else {
-                                Visuals::dark()
-                            };
-                            ui.ctx().set_visuals(visuals);
-                        }
-                    });
+                    ui.selectable_value(&mut self.page, Page::Settings, "Настройки");
                 });
                 ui.add_space(6.0);
                 ui.separator();
@@ -1256,6 +1279,7 @@ impl eframe::App for App {
                         Page::Games => self.games(ui),
                         Page::Booster => self.booster(ui),
                         Page::System => self.system(ui),
+                        Page::Settings => self.settings(ui),
                     });
             });
     }
