@@ -12,6 +12,16 @@ pub struct Capture {
     pub slow_frames_ms: f64,
 }
 
+impl Capture {
+    pub fn duration_seconds(&self) -> f64 {
+        self.frames_ms.iter().sum::<f64>() / 1000.0
+    }
+
+    pub fn slow_frames_per_minute(&self) -> f64 {
+        60.0 * self.slow_frames as f64 / self.duration_seconds()
+    }
+}
+
 pub fn read_capture(input: impl Read, pid: u32) -> Result<Capture, String> {
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
@@ -92,6 +102,14 @@ mod tests {
         assert_eq!(result.low_01_fps, None);
         assert_eq!(result.slow_frames, 1);
         assert!((result.average_fps - 100_000.0 / 1090.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn normalizes_slow_frames_by_the_recorded_duration() {
+        let input = "ProcessID,SwapChainAddress,msBetweenPresents\n8,main,950\n8,main,50\n";
+        let result = read_capture(input.as_bytes(), 8).unwrap();
+        assert_eq!(result.duration_seconds(), 1.0);
+        assert_eq!(result.slow_frames_per_minute(), 120.0);
     }
 
     #[test]

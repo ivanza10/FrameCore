@@ -15,6 +15,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub struct Benchmark {
     pub name: String,
+    pub executable: PathBuf,
     pub pid: u32,
     pub csv: PathBuf,
     pub capture: Capture,
@@ -50,6 +51,7 @@ pub fn run(
     let presentmon = presentmon
         .canonicalize()
         .map_err(|err| format!("PresentMon: {err}"))?;
+    let executable = executable.canonicalize().map_err(|err| err.to_string())?;
     let pid = find_target(&executable)?;
     let captures = data_dir().map_err(|err| err.to_string())?.join("captures");
     fs::create_dir_all(&captures).map_err(|err| err.to_string())?;
@@ -176,6 +178,7 @@ pub fn run(
         read_capture(csv, pid).map_err(|err| format!("{err}\nCSV: {}", path.display()))?;
     Ok(Benchmark {
         name,
+        executable,
         pid,
         csv: path,
         capture,

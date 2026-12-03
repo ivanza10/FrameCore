@@ -1,4 +1,6 @@
-use crate::{background, booster, capture, catalog, hardware, tray, watch};
+use crate::{
+    background, boost_session, booster, capture, catalog, hardware, memory_check, tray, watch,
+};
 use eframe::egui::{
     self, Color32, ComboBox, Context, Frame, Label, Pos2, RichText, ScrollArea, Sense, Shape,
     Stroke, TextEdit, Ui, Vec2, ViewportBuilder, ViewportCommand, Visuals,
@@ -52,10 +54,30 @@ pub fn run() -> eframe::Result {
             .map(|err| format!("Повторный запуск не сможет открыть текущее окно: {err}"))
     });
 
+    let notify = make_notifier();
+    let tray_status = tray.as_ref().ok().map(tray::Tray::status_handle);
+    let booster = boost_session::Service::start(move |status| {
+        if let Some(tray_status) = tray_status {
+            use boost_session::Mode;
+            let indicator = match status.mode {
+                Mode::ActiveAutomatic | Mode::ActiveManual => tray::Indicator::Active,
+                Mode::RestoreRequired | Mode::Unavailable => tray::Indicator::Problem,
+                _ if status.notice.as_ref().is_some_and(|(_, failure)| *failure) => {
+                    tray::Indicator::Problem
+                }
+                Mode::Waiting => tray::Indicator::Waiting,
+                Mode::Off => tray::Indicator::Off,
+            };
+            tray_status.set(indicator);
+        }
+        notify(Event::BoostStatus(status));
+    });
+    let boost_input = booster.input.clone();
     let (watch_targets, targets) = mpsc::channel();
     let notify = make_notifier();
     thread::spawn(move || {
         watch::watch(targets, |state| {
+            let _ = boost_input.send(boost_session::Command::Sessions(state.clone()));
             notify(Event::Sessions(state));
         });
     });
@@ -63,10 +85,10 @@ pub fn run() -> eframe::Result {
     scan_inventory(watch_targets.clone(), move |event| {
         notify(event);
     });
-    let booster = booster::Booster::open().map_err(|err| err.to_string());
 
     let mut latest_inventory = None;
     let mut latest_sessions = None;
+    let mut latest_boost = None;
     if hidden_start && tray.is_ok() {
         // Keep only the newest state while no GUI exists. The watcher runs in this mode too.
         loop {
@@ -74,12 +96,13 @@ pub fn run() -> eframe::Result {
                 Ok(Event::Tray(tray::Action::Open)) => break,
                 Ok(event @ Event::Inventory(..)) => latest_inventory = Some(event),
                 Ok(event @ Event::Sessions(..)) => latest_sessions = Some(event),
+                Ok(event @ Event::BoostStatus(..)) => latest_boost = Some(event),
                 Ok(Event::Tray(tray::Action::Exit)) | Err(_) => return Ok(()),
                 Ok(_) => {}
             }
         }
     }
-    let startup_events = [latest_inventory, latest_sessions]
+    let startup_events = [latest_inventory, latest_sessions, latest_boost]
         .into_iter()
         .flatten()
         .collect();
@@ -131,7 +154,7 @@ struct Background {
     events: Receiver<Event>,
     watch_targets: Sender<Vec<watch::Target>>,
     tray: Result<tray::Tray, String>,
-    booster: Result<booster::Booster, String>,
+    booster: boost_session::Service,
     startup_error: Option<String>,
 }
 
@@ -146,9 +169,73 @@ enum Event {
     Tray(tray::Action),
     Inventory(Vec<catalog::Game>, Vec<PathBuf>, Option<String>),
     Sessions(watch::State),
+    BoostStatus(boost_session::Status),
+    MemorySnapshot(bool, Result<memory_check::Snapshot, String>),
     Hardware(Result<hardware::Hardware, String>),
     Usage(hardware::Usage),
     Benchmark(Result<capture::Benchmark, String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordedBoost {
+    On,
+    Off,
+    Mixed,
+    Unknown,
+}
+
+impl RecordedBoost {
+    fn from_status(status: Option<&boost_session::Status>) -> Self {
+        match status {
+            Some(status) if status.mode.active() => Self::On,
+            Some(status)
+                if matches!(
+                    status.mode,
+                    boost_session::Mode::Off | boost_session::Mode::Waiting
+                ) =>
+            {
+                Self::Off
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::On => "Booster включён",
+            Self::Off => "Booster выключен",
+            Self::Mixed => "Booster менялся во время записи",
+            Self::Unknown => "Состояние Booster неизвестно",
+        }
+    }
+}
+
+struct Baseline {
+    csv: PathBuf,
+    executable: PathBuf,
+    name: String,
+    mode: RecordedBoost,
+    diagnostics: bool,
+    seconds: f64,
+    average_fps: f64,
+    low_fps: Option<f64>,
+    slow_per_minute: f64,
+}
+
+impl Baseline {
+    fn from_result(result: &capture::Benchmark, mode: RecordedBoost) -> Self {
+        Self {
+            csv: result.csv.clone(),
+            executable: result.executable.clone(),
+            name: result.name.clone(),
+            mode,
+            diagnostics: result.diagnostics.is_some(),
+            seconds: result.capture.duration_seconds(),
+            average_fps: result.capture.average_fps,
+            low_fps: result.capture.low_1_fps,
+            slow_per_minute: result.capture.slow_frames_per_minute(),
+        }
+    }
 }
 
 struct App {
@@ -171,8 +258,14 @@ struct App {
     startup_error: Option<String>,
     exit_message: bool,
     sessions: Option<watch::State>,
-    booster: Result<booster::Booster, String>,
-    booster_target: Option<watch::Session>,
+    booster: boost_session::Service,
+    boost_status: Option<boost_session::Status>,
+    memory_before: Option<memory_check::Snapshot>,
+    memory_after: Option<memory_check::Snapshot>,
+    memory_pending: bool,
+    memory_error: Option<String>,
+    baseline: Option<Baseline>,
+    recorded_boost: RecordedBoost,
     games: Vec<catalog::Game>,
     selected: Option<usize>,
     executable: String,
@@ -236,7 +329,13 @@ impl App {
             exit_message: false,
             sessions: None,
             booster,
-            booster_target: None,
+            boost_status: None,
+            memory_before: None,
+            memory_after: None,
+            memory_pending: false,
+            memory_error: None,
+            baseline: None,
+            recorded_boost: RecordedBoost::Unknown,
             games: Vec::new(),
             selected: None,
             executable: String::new(),
@@ -330,6 +429,7 @@ impl App {
         self.started = Some(Instant::now());
         self.error = None;
         self.result = None;
+        self.recorded_boost = RecordedBoost::from_status(self.boost_status.as_ref());
         thread::spawn(move || {
             let result = capture::run(
                 name,
@@ -586,73 +686,170 @@ impl App {
         }
         if let Some(result) = &self.result {
             show_result(ui, result);
+            ui.label(self.recorded_boost.label());
+            if let Some(baseline) = &self.baseline {
+                show_comparison(ui, baseline, result, self.recorded_boost);
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !result.cancelled,
+                        egui::Button::new("Запомнить как исходный замер"),
+                    )
+                    .clicked()
+                {
+                    self.baseline = Some(Baseline::from_result(result, self.recorded_boost));
+                }
+                if self.baseline.is_some() && ui.button("Сбросить исходный замер").clicked()
+                {
+                    self.baseline = None;
+                }
+            });
+        }
+    }
+
+    fn request_memory(&mut self, ctx: &Context, before: bool) {
+        self.memory_pending = true;
+        self.memory_error = None;
+        let (sender, ctx) = (self.sender.clone(), ctx.clone());
+        thread::spawn(move || {
+            post(
+                &sender,
+                &ctx,
+                Event::MemorySnapshot(before, memory_check::take_snapshot(before)),
+            );
+        });
+    }
+
+    fn memory_check(&mut self, ui: &mut Ui) {
+        ui.heading("Проверка оперативной памяти");
+        ui.weak("Сделайте исходный снимок, закройте обычным способом ненужную программу и сделайте второй снимок.");
+        ui.add_enabled_ui(!self.memory_pending && self.started.is_none(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Снять показания до").clicked() {
+                    self.request_memory(ui.ctx(), true);
+                }
+                if ui
+                    .add_enabled(
+                        self.memory_before.is_some(),
+                        egui::Button::new("Снять показания после"),
+                    )
+                    .clicked()
+                {
+                    self.request_memory(ui.ctx(), false);
+                }
+            });
+        });
+        if self.memory_pending {
+            ui.spinner();
+        }
+        if let Some(error) = &self.memory_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if let Some(before) = &self.memory_before {
+            ui.label(format!(
+                "Доступно RAM до · {} ГиБ",
+                hardware::gib(before.memory.available_bytes)
+            ));
+            if let Some(after) = &self.memory_after {
+                let delta =
+                    after.memory.available_bytes as i128 - before.memory.available_bytes as i128;
+                let commit = after.memory.commit_bytes as i128 - before.memory.commit_bytes as i128;
+                ui.label(format!(
+                    "Доступно RAM после · {} ГиБ ({:+.0} МиБ)",
+                    hardware::gib(after.memory.available_bytes),
+                    delta as f64 / 1_048_576.0
+                ));
+                ui.weak(format!(
+                    "Изменение выделенной виртуальной памяти (commit) · {:+.0} МиБ",
+                    commit as f64 / 1_048_576.0
+                ));
+                ui.weak("Разница относится ко всему ПК. Windows и другие процессы могут менять расход памяти между снимками.");
+            }
+            ui.collapsing("Кто занимал RAM до изменения", |ui| {
+                for process in &before.largest_processes {
+                    ui.label(format!("{} · PID {} · {} МиБ", process.name, process.pid, process.bytes / 1_048_576));
+                }
+                ui.weak("В рабочие наборы может входить общая память. Они показывают, что стоит проверить.");
+            });
         }
     }
 
     fn booster(&mut self, ui: &mut Ui) {
+        use boost_session::{Command, Mode};
+
         ui.heading("Game Booster");
         ui.collapsing("Автозапуск и трей", |ui| {
             self.startup_settings(ui)
         });
         ui.add_space(8.0);
-        ui.label("Проверка схемы «Высокая производительность»");
-        ui.weak("Включается по кнопке для текущей игры. Может повысить энергопотребление. Влияние на FPS предстоит измерить.");
-        ui.add_space(8.0);
-        match booster::current_plan_name() {
-            Ok(name) => {
-                ui.label(format!("Активная схема: {name}"));
-            }
-            Err(err) => {
-                ui.weak(format!("Схема питания недоступна: {err}"));
-            }
+        ui.weak("Действие Booster — временно переключить схему Windows на «Высокая производительность». Эффект проверяется сравнением записей FPS. Доступную RAM можно сравнить снимками ниже.");
+        if let Ok(name) = booster::current_plan_name() {
+            ui.label(format!("Активная схема: {name}"));
         }
-        let Ok(booster) = &mut self.booster else {
-            if let Err(error) = &self.booster {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
+        let Some(status) = &self.boost_status else {
+            ui.weak("Подготавливаем Booster…");
             return;
         };
-
-        if booster.pending() {
-            if let Some(target) = &self.booster_target {
-                ui.label(format!("Эксперимент для игры «{}»", target.name));
-            }
-            if ui.button("Восстановить исходную схему").clicked() {
-                booster.restore();
-                if !booster.pending() {
-                    self.booster_target = None;
-                }
-            }
+        let text = match status.mode {
+            Mode::Off => "Booster выключен",
+            Mode::Waiting => "Booster ждёт запуска игры",
+            Mode::ActiveAutomatic => "Booster активен · автоматически",
+            Mode::ActiveManual => "Booster активен · вручную",
+            Mode::RestoreRequired => "Требуется восстановление схемы",
+            Mode::Unavailable => "Booster недоступен",
+        };
+        if status.mode.active() {
+            ui.colored_label(Color32::from_rgb(46, 159, 92), RichText::new(text).strong());
         } else {
-            let session = match &self.sessions {
-                Some((_, Ok(sessions))) => match sessions.as_slice() {
-                    [session] => Some(session),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if session.is_none() {
-                ui.weak("Для эксперимента запустите одну распознаваемую игру.");
-            }
-            if ui
-                .add_enabled(
-                    session.is_some() && self.started.is_none(),
-                    egui::Button::new("Испытать схему для этой игры"),
-                )
-                .clicked()
-                && let Some(session) = session
-                && booster.start(&session.name)
-            {
-                self.booster_target = Some(session.clone());
-            }
+            ui.label(RichText::new(text).strong());
         }
-        if let Some((notice, failed)) = booster.notice() {
-            if failed {
+
+        let mut automatic = status.automatic;
+        if ui
+            .add_enabled(
+                status.mode != Mode::Unavailable && self.started.is_none(),
+                egui::Checkbox::new(
+                    &mut automatic,
+                    "Включать Booster при запуске распознанной игры",
+                ),
+            )
+            .changed()
+        {
+            let _ = self.booster.input.send(Command::SetAutomatic(automatic));
+        }
+
+        if status.mode.active() || status.mode == Mode::RestoreRequired {
+            let label = if status.mode == Mode::RestoreRequired {
+                "Повторить восстановление"
+            } else {
+                "Остановить Booster"
+            };
+            if ui.button(label).clicked() {
+                let _ = self.booster.input.send(Command::Stop);
+            }
+        } else if ui
+            .add_enabled(
+                status.mode != Mode::Unavailable && self.started.is_none(),
+                egui::Button::new("Запустить Booster вручную"),
+            )
+            .clicked()
+        {
+            let _ = self.booster.input.send(Command::StartManual);
+        }
+
+        ui.weak(
+            "Ручной режим доступен без распознанной игры. Он выключается по кнопке или через час. Для распознанной игры Booster также остановится после выхода.",
+        );
+        if let Some((notice, failed)) = &status.notice {
+            if *failed {
                 ui.colored_label(ui.visuals().error_fg_color, notice);
             } else {
                 ui.label(notice);
             }
         }
+        ui.separator();
+        self.memory_check(ui);
     }
 
     fn startup_settings(&mut self, ui: &mut Ui) {
@@ -838,18 +1035,24 @@ impl eframe::App for App {
                     self.inventory_pending = false;
                     self.inventory_error = error;
                 }
-                Event::Sessions(state) => {
-                    if let Some(target) = &self.booster_target
-                        && !state.1.as_ref().is_ok_and(|sessions| {
-                            sessions.iter().any(|session| session.same_instance(target))
-                        })
-                    {
-                        self.booster_target = None;
-                        if let Ok(booster) = &mut self.booster {
-                            booster.restore();
-                        }
+                Event::Sessions(state) => self.sessions = Some(state),
+                Event::BoostStatus(status) => {
+                    let mode = RecordedBoost::from_status(Some(&status));
+                    if self.started.is_some() && self.recorded_boost != mode {
+                        self.recorded_boost = RecordedBoost::Mixed;
                     }
-                    self.sessions = Some(state);
+                    self.boost_status = Some(status);
+                }
+                Event::MemorySnapshot(before, result) => {
+                    self.memory_pending = false;
+                    match result {
+                        Ok(snapshot) if before => {
+                            self.memory_before = Some(snapshot);
+                            self.memory_after = None;
+                        }
+                        Ok(snapshot) => self.memory_after = Some(snapshot),
+                        Err(error) => self.memory_error = Some(error),
+                    }
                 }
                 Event::Hardware(hardware) => self.hardware = Some(hardware),
                 Event::Usage(usage) => {
@@ -881,12 +1084,8 @@ impl eframe::App for App {
                 self.window_hidden = true;
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             }
-        } else if closing {
-            if self.started.is_some() {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            } else if let Ok(booster) = &mut self.booster {
-                booster.restore();
-            }
+        } else if closing && self.started.is_some() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
         if !minimized
             && !self.window_hidden
@@ -960,6 +1159,74 @@ fn rows(ui: &mut Ui, title: &str, rows: &[String]) {
     }
     for row in rows {
         ui.label(row);
+    }
+}
+
+fn show_comparison(
+    ui: &mut Ui,
+    before: &Baseline,
+    result: &capture::Benchmark,
+    mode: RecordedBoost,
+) {
+    ui.heading("Сравнение замеров");
+    ui.label(format!(
+        "Исходный замер · {} · {}",
+        before.name,
+        before.mode.label()
+    ));
+    if before.csv == result.csv {
+        ui.weak("Исходный замер сохранён. Запишите ту же игру во втором режиме.");
+        return;
+    }
+    if before.executable != result.executable {
+        ui.weak("Для сравнения запишите тот же игровой EXE.");
+        return;
+    }
+    let after = Baseline::from_result(result, mode);
+    let value = |number: Option<f64>| number.map_or_else(|| "—".into(), |n| format!("{n:.1}"));
+    egui::Grid::new("benchmark_comparison")
+        .striped(true)
+        .show(ui, |ui| {
+            ui.label("Показатель");
+            ui.label("До");
+            ui.label("После");
+            ui.label("Разница");
+            ui.end_row();
+            for (label, before, after) in [
+                (
+                    "Средний FPS",
+                    Some(before.average_fps),
+                    Some(after.average_fps),
+                ),
+                ("1% Low", before.low_fps, after.low_fps),
+                (
+                    "Кадров от 50 мс в минуту",
+                    Some(before.slow_per_minute),
+                    Some(after.slow_per_minute),
+                ),
+            ] {
+                ui.label(label);
+                ui.label(value(before));
+                ui.label(value(after));
+                let difference = before
+                    .zip(after)
+                    .map_or_else(|| "—".into(), |(a, b)| format!("{:+.1}", b - a));
+                ui.label(difference);
+                ui.end_row();
+            }
+        });
+    let changes_varied = before.diagnostics != after.diagnostics
+        || result.cancelled
+        || (before.seconds - after.seconds).abs() > 5.0;
+    if changes_varied {
+        ui.weak("Режим диагностики или длительность отличаются. Для вывода повторите записи в одинаковых условиях.");
+    } else if !matches!(
+        (before.mode, after.mode),
+        (RecordedBoost::On, RecordedBoost::Off) | (RecordedBoost::Off, RecordedBoost::On)
+    ) {
+        ui.weak("Для проверки Booster нужен один замер с ним и один без него.");
+    } else {
+        ui.weak("Сравните несколько повторов в одной сцене с теми же настройками.");
     }
 }
 

@@ -81,13 +81,13 @@ fn counter(handle: PDH_HCOUNTER) -> Option<f64> {
 }
 
 #[derive(Serialize)]
-struct Memory {
-    available_bytes: u64,
-    commit_bytes: u64,
-    commit_limit_bytes: u64,
+pub(crate) struct Memory {
+    pub available_bytes: u64,
+    pub commit_bytes: u64,
+    pub commit_limit_bytes: u64,
 }
 
-fn memory() -> Option<Memory> {
+pub(crate) fn memory() -> Option<Memory> {
     let len = size_of::<PERFORMANCE_INFORMATION>() as u32;
     let mut value = PERFORMANCE_INFORMATION {
         cb: len,

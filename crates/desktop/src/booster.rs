@@ -82,6 +82,10 @@ impl Booster {
         self.pending.is_some()
     }
 
+    pub fn applied_now(&self) -> bool {
+        self.pending.is_some() && active_scheme().is_ok_and(|active| active == HIGH_PERFORMANCE)
+    }
+
     pub fn notice(&self) -> Option<(&str, bool)> {
         self.notice
             .as_ref()
@@ -90,10 +94,18 @@ impl Booster {
 
     pub fn start(&mut self, game: &str) -> bool {
         let (message, failed) = match self.apply() {
-            Ok(true) => (
-                format!("Для игры «{game}» включена высокая производительность."),
-                false,
-            ),
+            Ok(true) => {
+                let previous = self
+                    .pending
+                    .and_then(|plan| scheme_name(plan.original).ok())
+                    .unwrap_or_else(|| "исходная схема".into());
+                (
+                    format!(
+                        "Сеанс «{game}». Схема Windows изменена с «{previous}» на «Высокая производительность»."
+                    ),
+                    false,
+                )
+            }
             Ok(false) => (
                 "Схема высокой производительности уже активна. FrameCore ничего не менял.".into(),
                 false,

@@ -5,6 +5,8 @@ mod app;
 #[cfg(windows)]
 mod background;
 #[cfg(windows)]
+mod boost_session;
+#[cfg(windows)]
 mod booster;
 #[cfg(windows)]
 mod capture;
@@ -16,6 +18,8 @@ mod diagnostics;
 mod game_folders;
 #[cfg(windows)]
 mod hardware;
+#[cfg(windows)]
+mod memory_check;
 #[cfg(any(windows, test))]
 mod power_trial;
 #[cfg(windows)]

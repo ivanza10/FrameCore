@@ -48,12 +48,6 @@ pub struct Session {
     started: u64,
 }
 
-impl Session {
-    pub fn same_instance(&self, other: &Self) -> bool {
-        self.pid == other.pid && self.started == other.started
-    }
-}
-
 pub type State = (usize, Result<Vec<Session>, String>);
 
 pub fn watch(targets: Receiver<Vec<Target>>, mut report: impl FnMut(State)) {
