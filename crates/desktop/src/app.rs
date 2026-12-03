@@ -204,7 +204,7 @@ impl RecordedBoost {
         match self {
             Self::On => "Booster включён",
             Self::Off => "Booster выключен",
-            Self::Mixed => "Booster менялся во время записи",
+            Self::Mixed => "Booster включали или выключали во время замера",
             Self::Unknown => "Состояние Booster неизвестно",
         }
     }
@@ -411,15 +411,18 @@ impl App {
                 });
             (executable, name)
         } else {
-            self.error = Some("Выберите игру с известным EXE или укажите путь к EXE вручную. Если обнаружена одна запущенная игра, доступен автовыбор.".into());
+            self.error = Some("Если запущена одна распознанная игра, выберите «Выбирать запущенную игру». Иначе выберите игру из списка или укажите путь к её файлу .exe.".into());
             return;
         };
         let Some(presentmon) = catalog::exe_path(&self.presentmon) else {
-            self.error = Some("Укажите полный путь к PresentMon CLI 2.6.0.".into());
+            self.error = Some("Не найден файл для записи FPS. Укажите путь к PresentMon в дополнительных настройках.".into());
             return;
         };
         if executable == presentmon {
-            self.error = Some("Для игры и PresentMon нужны разные файлы.".into());
+            self.error = Some(
+                "В настройках записи FPS укажите PresentMon.exe, а в поле игры — файл .exe игры."
+                    .into(),
+            );
             return;
         }
         let (sender, ctx, seconds) = (self.sender.clone(), ctx.clone(), self.seconds);
@@ -446,7 +449,7 @@ impl App {
     fn save_game(&mut self, ctx: &Context) {
         let name = self.manual_name.trim();
         let Some(executable) = catalog::exe_path(&self.executable) else {
-            self.manual_error = Some("Укажите путь к EXE игры выше.".into());
+            self.manual_error = Some("Укажите существующий файл .exe игры в поле выше.".into());
             return;
         };
         if name.is_empty() {
@@ -470,16 +473,16 @@ impl App {
     }
 
     fn games(&mut self, ui: &mut Ui) {
-        ui.heading("Игровой сеанс");
+        ui.heading("Обнаружение игр");
         match &self.sessions {
             None => {
-                ui.weak("Подготавливаем обнаружение игр…");
+                ui.weak("Проверяем, какие игры запущены…");
             }
             Some((0, _)) => {
-                ui.weak("Для обнаружения добавьте путь к игровому EXE.");
+                ui.weak("Добавьте папку с играми или укажите файл .exe игры.");
             }
             Some((_, Ok(sessions))) if sessions.is_empty() => {
-                ui.weak("Нет активных игровых сеансов.");
+                ui.weak("Запущенных игр не обнаружено.");
             }
             Some((_, Ok(sessions))) => {
                 for session in sessions {
@@ -494,12 +497,13 @@ impl App {
             }
         }
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Игра для замера");
             let current = self
                 .selected
                 .and_then(|i| self.games.get(i))
                 .map(|g| g.name.as_str())
-                .unwrap_or("Автовыбор игры");
+                .unwrap_or("Выбирать запущенную игру");
             let mut selected = self.selected;
             ComboBox::from_id_salt("games")
                 .width(300.0)
@@ -512,7 +516,7 @@ impl App {
                             format!("{}  ·  {}", game.name, game.source),
                         );
                     }
-                    ui.selectable_value(&mut selected, None, "Автовыбор игры");
+                    ui.selectable_value(&mut selected, None, "Выбирать запущенную игру");
                 });
             if self.started.is_none() && self.selected != selected {
                 if let Some(i) = selected {
@@ -525,25 +529,28 @@ impl App {
             if ui
                 .add_enabled(
                     !self.inventory_pending,
-                    egui::Button::new("Обновить список"),
+                    egui::Button::new("Найти установленные игры"),
                 )
                 .clicked()
             {
                 self.refresh_games(ui.ctx());
             }
         });
+        ui.weak(
+            "Выбор в списке заполняет путь к игре для замера. Автообнаружение работает отдельно.",
+        );
         if let Some(error) = &self.inventory_error {
             ui.label(error);
         } else if self.inventory_pending {
             ui.weak("Ищем установленные игры…");
         } else if self.games.is_empty() {
-            ui.weak("Игры не найдены. Добавьте папку с играми или укажите игровой EXE.");
+            ui.weak("Установленные игры не найдены. Добавьте папку с играми или укажите файл .exe игры.");
         }
         if let Some(game) = self.selected.and_then(|i| self.games.get(i)) {
             ui.add(Label::new(game.directory.display().to_string()).wrap());
         }
-        ui.collapsing("Папки с играми", |ui| {
-            ui.weak("Выберите общую папку для установок вне лаунчеров или папку одной игры.");
+        ui.collapsing("Папки для поиска игр", |ui| {
+            ui.weak("Укажите папку с играми, которые не появились в списке. Подойдёт и папка одной игры.");
             ui.horizontal(|ui| {
                 ui.add(TextEdit::singleline(&mut self.folder_path).hint_text(r"D:\Games"));
                 if ui
@@ -569,7 +576,7 @@ impl App {
                     if ui
                         .add_enabled(
                             !self.inventory_pending && self.started.is_none(),
-                            egui::Button::new("Убрать"),
+                            egui::Button::new("Убрать из поиска"),
                         )
                         .clicked()
                     {
@@ -592,23 +599,23 @@ impl App {
             }
         });
         ui.add_space(12.0);
-        ui.label("Исполняемый файл игры");
+        ui.label("Путь к файлу игры (.exe)");
         ui.add_enabled(
             self.started.is_none(),
             TextEdit::singleline(&mut self.executable)
                 .desired_width(f32::INFINITY)
                 .hint_text(r"D:\Games\Game\Game.exe"),
         );
-        ui.weak("Если путь пуст или ведёт к лаунчеру, возьмите путь запущенной игры в Диспетчере задач → «Подробности».");
+        ui.weak("Если игра не распознана, запустите её. В Диспетчере задач на вкладке «Подробности» найдите процесс игры и выберите «Открыть расположение файла».");
         ui.collapsing(
-            "Запомнить игру для автообнаружения",
+            "Добавить игру в автообнаружение",
             |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(TextEdit::singleline(&mut self.manual_name).hint_text("Название"));
+                    ui.add(TextEdit::singleline(&mut self.manual_name).hint_text("Название игры"));
                     if ui
                         .add_enabled(
                             !self.inventory_pending && self.started.is_none(),
-                            egui::Button::new("Сохранить"),
+                            egui::Button::new("Запомнить игру"),
                         )
                         .clicked()
                     {
@@ -623,22 +630,23 @@ impl App {
         ui.add_space(14.0);
         ui.separator();
         ui.add_space(10.0);
-        ui.heading("Запись времени кадра");
+        ui.heading("Замер FPS и плавности игры");
         if self.started.is_none()
             && let Some(session) = self.automatic_recording_target()
         {
-            ui.label(format!("Будет записана: {}", session.name));
+            ui.label(format!("Автоматически выбрана {}", session.name));
         }
         ui.weak(
-            "Начните запись во время игры. При одной обнаруженной игре цель выбирается автоматически. Результат сохранится в CSV.",
+            "Запустите замер во время игры. FrameCore запишет FPS и интервалы между кадрами в CSV.",
         );
         ui.add_enabled_ui(self.started.is_none(), |ui| {
             ui.checkbox(
                 &mut self.collect_diagnostics,
-                "Снять нагрузку ПК вместе с FPS",
+                "Записывать загрузку ПК и расход памяти",
             );
-            ui.horizontal(|ui| {
-                ui.label("Длительность");
+            ui.weak("При включении этой опции в отдельный файл попадут загрузка процессора, видеокарты и диска, расход оперативной памяти и активность программ.");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Длительность замера");
                 ComboBox::from_id_salt("duration")
                     .selected_text(format!("{} с", self.seconds))
                     .show_ui(ui, |ui| {
@@ -650,12 +658,12 @@ impl App {
                             );
                         }
                     });
-                if ui.button("Начать запись").clicked() {
+                if ui.button("Начать замер").clicked() {
                     self.start(ui.ctx());
                 }
             });
-            ui.collapsing("Настройки PresentMon", |ui| {
-                ui.label("Путь к PresentMon CLI 2.6.0");
+            ui.collapsing("Дополнительные настройки замера", |ui| {
+                ui.label("Файл PresentMon для записи FPS");
                 ui.add(TextEdit::singleline(&mut self.presentmon).desired_width(f32::INFINITY));
             });
         });
@@ -663,7 +671,7 @@ impl App {
             let seconds = started.elapsed().as_secs_f32();
             let stopping = self.cancel.load(Ordering::Relaxed);
             if ui
-                .add_enabled(!stopping, egui::Button::new("Остановить запись"))
+                .add_enabled(!stopping, egui::Button::new("Остановить замер"))
                 .clicked()
             {
                 self.cancel.store(true, Ordering::Relaxed);
@@ -671,11 +679,11 @@ impl App {
             ui.add(
                 egui::ProgressBar::new((seconds / self.seconds as f32).min(1.0)).text(
                     if stopping {
-                        "Запись останавливается…"
+                        "Останавливаем замер…"
                     } else if seconds < self.seconds as f32 {
-                        "Идёт запись"
+                        "Идёт замер"
                     } else {
-                        "Обработка CSV"
+                        "Готовим результаты…"
                     },
                 ),
             );
@@ -694,13 +702,13 @@ impl App {
                 if ui
                     .add_enabled(
                         !result.cancelled,
-                        egui::Button::new("Запомнить как исходный замер"),
+                        egui::Button::new("Использовать этот замер для сравнения"),
                     )
                     .clicked()
                 {
                     self.baseline = Some(Baseline::from_result(result, self.recorded_boost));
                 }
-                if self.baseline.is_some() && ui.button("Сбросить исходный замер").clicked()
+                if self.baseline.is_some() && ui.button("Убрать замер из сравнения").clicked()
                 {
                     self.baseline = None;
                 }
@@ -722,17 +730,17 @@ impl App {
     }
 
     fn memory_check(&mut self, ui: &mut Ui) {
-        ui.heading("Проверка оперативной памяти");
-        ui.weak("Сделайте исходный снимок, закройте обычным способом ненужную программу и сделайте второй снимок.");
+        ui.heading("Сравнение доступной оперативной памяти");
+        ui.weak("Измерьте доступную память до и после изменения. Например, закройте ненужную программу между замерами.");
         ui.add_enabled_ui(!self.memory_pending && self.started.is_none(), |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Снять показания до").clicked() {
+                if ui.button("Измерить память до").clicked() {
                     self.request_memory(ui.ctx(), true);
                 }
                 if ui
                     .add_enabled(
                         self.memory_before.is_some(),
-                        egui::Button::new("Снять показания после"),
+                        egui::Button::new("Измерить память после"),
                     )
                     .clicked()
                 {
@@ -748,7 +756,7 @@ impl App {
         }
         if let Some(before) = &self.memory_before {
             ui.label(format!(
-                "Доступно RAM до · {} ГиБ",
+                "До изменения доступно {} ГиБ",
                 hardware::gib(before.memory.available_bytes)
             ));
             if let Some(after) = &self.memory_after {
@@ -756,22 +764,35 @@ impl App {
                     after.memory.available_bytes as i128 - before.memory.available_bytes as i128;
                 let commit = after.memory.commit_bytes as i128 - before.memory.commit_bytes as i128;
                 ui.label(format!(
-                    "Доступно RAM после · {} ГиБ ({:+.0} МиБ)",
+                    "После изменения доступно {} ГиБ ({:+.0} МиБ)",
                     hardware::gib(after.memory.available_bytes),
                     delta as f64 / 1_048_576.0
                 ));
-                ui.weak(format!(
-                    "Изменение выделенной виртуальной памяти (commit) · {:+.0} МиБ",
-                    commit as f64 / 1_048_576.0
-                ));
+                ui.collapsing(
+                    "Дополнительные показатели памяти",
+                    |ui| {
+                        ui.label(format!(
+                            "Изменение объёма выделенной виртуальной памяти (commit) · {:+.0} МиБ",
+                            commit as f64 / 1_048_576.0
+                        ));
+                    },
+                );
                 ui.weak("Разница относится ко всему ПК. Windows и другие процессы могут менять расход памяти между снимками.");
             }
-            ui.collapsing("Кто занимал RAM до изменения", |ui| {
-                for process in &before.largest_processes {
-                    ui.label(format!("{} · PID {} · {} МиБ", process.name, process.pid, process.bytes / 1_048_576));
-                }
-                ui.weak("В рабочие наборы может входить общая память. Они показывают, что стоит проверить.");
-            });
+            ui.collapsing(
+                "Программы с наибольшим расходом памяти в первом замере",
+                |ui| {
+                    for process in &before.largest_processes {
+                        ui.label(format!(
+                            "{} · PID {} · {} МиБ",
+                            process.name,
+                            process.pid,
+                            process.bytes / 1_048_576
+                        ));
+                    }
+                    ui.weak("Часть этой памяти может использоваться несколькими программами.");
+                },
+            );
         }
     }
 
@@ -779,24 +800,24 @@ impl App {
         use boost_session::{Command, Mode};
 
         ui.heading("Game Booster");
-        ui.collapsing("Автозапуск и трей", |ui| {
+        ui.collapsing("Запуск FrameCore вместе с Windows", |ui| {
             self.startup_settings(ui)
         });
         ui.add_space(8.0);
-        ui.weak("Действие Booster — временно переключить схему Windows на «Высокая производительность». Эффект проверяется сравнением записей FPS. Доступную RAM можно сравнить снимками ниже.");
+        ui.weak("Booster временно включает схему питания «Высокая производительность». Чтобы проверить результат, сравните замеры FPS с Booster и без него.");
         if let Ok(name) = booster::current_plan_name() {
-            ui.label(format!("Активная схема: {name}"));
+            ui.label(format!("Текущая схема питания — {name}"));
         }
         let Some(status) = &self.boost_status else {
-            ui.weak("Подготавливаем Booster…");
+            ui.weak("Проверяем состояние Booster…");
             return;
         };
         let text = match status.mode {
             Mode::Off => "Booster выключен",
             Mode::Waiting => "Booster ждёт запуска игры",
-            Mode::ActiveAutomatic => "Booster активен · автоматически",
-            Mode::ActiveManual => "Booster активен · вручную",
-            Mode::RestoreRequired => "Требуется восстановление схемы",
+            Mode::ActiveAutomatic => "Booster включён автоматически",
+            Mode::ActiveManual => "Booster включён вручную",
+            Mode::RestoreRequired => "Прежняя схема питания не восстановлена",
             Mode::Unavailable => "Booster недоступен",
         };
         if status.mode.active() {
@@ -811,7 +832,7 @@ impl App {
                 status.mode != Mode::Unavailable && self.started.is_none(),
                 egui::Checkbox::new(
                     &mut automatic,
-                    "Включать Booster при запуске распознанной игры",
+                    "Включать Booster при запуске обнаруженной игры",
                 ),
             )
             .changed()
@@ -821,9 +842,9 @@ impl App {
 
         if status.mode.active() || status.mode == Mode::RestoreRequired {
             let label = if status.mode == Mode::RestoreRequired {
-                "Повторить восстановление"
+                "Вернуть прежнюю схему питания"
             } else {
-                "Остановить Booster"
+                "Выключить Booster"
             };
             if ui.button(label).clicked() {
                 let _ = self.booster.input.send(Command::Stop);
@@ -831,7 +852,7 @@ impl App {
         } else if ui
             .add_enabled(
                 status.mode != Mode::Unavailable && self.started.is_none(),
-                egui::Button::new("Запустить Booster вручную"),
+                egui::Button::new("Включить Booster вручную"),
             )
             .clicked()
         {
@@ -839,7 +860,7 @@ impl App {
         }
 
         ui.weak(
-            "Ручной режим доступен без распознанной игры. Он выключается по кнопке или через час. Для распознанной игры Booster также остановится после выхода.",
+            "Ручной режим работает и с играми, которые FrameCore не распознал. Он выключится по кнопке или через час. Если при включении FrameCore видел запущенные игры, Booster также выключится после закрытия последней.",
         );
         if let Some((notice, failed)) = &status.notice {
             if *failed {
@@ -856,7 +877,7 @@ impl App {
         if let Err(error) = &self.tray {
             ui.colored_label(
                 ui.visuals().error_fg_color,
-                format!("Трей недоступен: {error}"),
+                format!("Недоступен значок FrameCore рядом с часами: {error}"),
             );
             return;
         }
@@ -865,7 +886,7 @@ impl App {
                 let info = match status {
                     background::Startup::Disabled => "Автозапуск выключен.",
                     background::Startup::ThisCopy => {
-                        "FrameCore запускается в трее при входе в Windows."
+                        "FrameCore запускается в фоне при входе в Windows."
                     }
                     background::Startup::OtherCopy => {
                         "Автозапуск настроен на другую копию FrameCore."
@@ -874,7 +895,7 @@ impl App {
                 ui.label(info);
                 ui.horizontal(|ui| {
                     if status != background::Startup::ThisCopy
-                        && ui.button("Включить автозапуск этой копии").clicked()
+                        && ui.button("Запускать FrameCore с Windows").clicked()
                     {
                         self.startup_error = background::change_startup(true)
                             .err()
@@ -882,7 +903,7 @@ impl App {
                         ui.ctx().request_repaint();
                     }
                     if status != background::Startup::Disabled
-                        && ui.button("Выключить автозапуск").clicked()
+                        && ui.button("Отключить запуск FrameCore с Windows").clicked()
                     {
                         self.startup_error = background::change_startup(false)
                             .err()
@@ -895,7 +916,7 @@ impl App {
                 ui.colored_label(ui.visuals().error_fg_color, err.to_string());
             }
         }
-        ui.weak("Свернуть или закрыть окно — оставить FrameCore в трее. Для завершения выберите «Выйти» в меню значка.");
+        ui.weak("При сворачивании или закрытии окна FrameCore продолжит работать в фоне. Чтобы завершить работу, выберите «Выйти» в меню значка FrameCore рядом с часами.");
         if let Some(error) = &self.startup_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -912,18 +933,22 @@ impl App {
                 .map_or_else(|| "—".into(), |n| n.to_string());
             ui.label(format!("{} ядер · {} потоков", cores, usage.threads.len()));
             ui.add(
-                egui::ProgressBar::new(usage.cpu / 100.0).text(format!("CPU {:.0}%", usage.cpu)),
+                egui::ProgressBar::new(usage.cpu / 100.0)
+                    .text(format!("Загрузка процессора {:.0}%", usage.cpu)),
             );
-            ui.collapsing("Загрузка и частота потоков", |ui| {
-                for (i, (load, mhz)) in usage.threads.iter().enumerate() {
-                    let freq = if *mhz == 0 {
-                        "—".into()
-                    } else {
-                        format!("{mhz} МГц")
-                    };
-                    ui.label(format!("CPU {}    {load:.0}%    {freq}", i + 1));
-                }
-            });
+            ui.collapsing(
+                "Загрузка и частота каждого потока процессора",
+                |ui| {
+                    for (i, (load, mhz)) in usage.threads.iter().enumerate() {
+                        let freq = if *mhz == 0 {
+                            "—".into()
+                        } else {
+                            format!("{mhz} МГц")
+                        };
+                        ui.label(format!("CPU {}    {load:.0}%    {freq}", i + 1));
+                    }
+                },
+            );
             ui.add_space(10.0);
             ui.label(RichText::new("Оперативная память").strong());
             let used = usage.ram_total.saturating_sub(usage.ram_available);
@@ -948,25 +973,22 @@ impl App {
                 let speed = module
                     .configured_clock_speed
                     .filter(|&n| n > 0)
-                    .map_or_else(
-                        || "частота неизвестна".into(),
-                        |n| format!("{n} MT/s по SMBIOS"),
-                    );
+                    .map_or_else(|| "частота неизвестна".into(), |n| format!("{n} МТ/с"));
                 ui.label(format!("{manufacturer} · {size} ГиБ · {speed}"));
             }
             ui.add_space(10.0);
-            ui.label(RichText::new("Графические адаптеры").strong());
+            ui.label(RichText::new("Видеокарты").strong());
             if usage.gpus.is_empty() {
-                ui.weak("Счётчики GPU недоступны.");
+                ui.weak("Показатели загрузки видеокарты недоступны.");
             }
             for gpu in &usage.gpus {
                 let load = gpu.usage.map_or_else(
                     || "загрузка недоступна".into(),
-                    |n| format!("{n:.0}% суммарно по движкам"),
+                    |n| format!("{n:.0}% суммарно по блокам видеокарты"),
                 );
                 let memory = |bytes: Option<u64>| bytes.map_or_else(|| "—".into(), hardware::gib);
                 ui.label(format!(
-                    "{} · {} · VRAM FrameCore {} ГиБ · VRAM адаптера {} ГиБ",
+                    "{} · {} · видеопамять FrameCore {} ГиБ · всего на видеокарте {} ГиБ",
                     gpu.name,
                     load,
                     memory(gpu.framecore_vram_used),
@@ -981,10 +1003,10 @@ impl App {
                 ));
             }
             if !hw.wmi_available {
-                ui.weak("Источник WMI недоступен.");
+                ui.weak("Windows не предоставила часть сведений об оборудовании.");
             }
             rows(ui, "Дисплеи", &hw.displays);
-            rows(ui, "Тома", &hw.disks);
+            rows(ui, "Диски", &hw.disks);
         } else if let Some(Err(error)) = &self.hardware {
             ui.colored_label(
                 ui.visuals().error_fg_color,
@@ -1104,15 +1126,15 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("FrameCore").size(24.0).strong());
                     ui.add_space(18.0);
-                    ui.selectable_value(&mut self.page, Page::Games, "Игры и бенчмарки");
+                    ui.selectable_value(&mut self.page, Page::Games, "Игры и замеры FPS");
                     ui.selectable_value(&mut self.page, Page::Booster, "Booster");
                     ui.selectable_value(&mut self.page, Page::System, "Система");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button(if ui.visuals().dark_mode {
-                                "Светлая тема"
+                                "Включить светлую тему"
                             } else {
-                                "Тёмная тема"
+                                "Включить тёмную тему"
                             })
                             .clicked()
                         {
@@ -1129,7 +1151,9 @@ impl eframe::App for App {
                 ui.separator();
                 ui.add_space(12.0);
                 if let Err(error) = &self.tray {
-                    ui.weak(format!("Трей недоступен: {error}"));
+                    ui.weak(format!(
+                        "Недоступен значок FrameCore рядом с часами: {error}"
+                    ));
                 }
                 if self.exit_message && self.started.is_some() {
                     ui.label("Чтобы выйти, остановите запись или дождитесь её завершения.");
@@ -1170,16 +1194,16 @@ fn show_comparison(
 ) {
     ui.heading("Сравнение замеров");
     ui.label(format!(
-        "Исходный замер · {} · {}",
+        "Первый замер · {} · {}",
         before.name,
         before.mode.label()
     ));
     if before.csv == result.csv {
-        ui.weak("Исходный замер сохранён. Запишите ту же игру во втором режиме.");
+        ui.weak("Повторите замер в той же сцене с другим состоянием Booster. Выберите ту же длительность и такое же состояние галочки записи показателей ПК.");
         return;
     }
     if before.executable != result.executable {
-        ui.weak("Для сравнения запишите тот же игровой EXE.");
+        ui.weak("Для сравнения проведите второй замер в той же игре.");
         return;
     }
     let after = Baseline::from_result(result, mode);
@@ -1188,8 +1212,8 @@ fn show_comparison(
         .striped(true)
         .show(ui, |ui| {
             ui.label("Показатель");
-            ui.label("До");
-            ui.label("После");
+            ui.label("Первый замер");
+            ui.label("Новый замер");
             ui.label("Разница");
             ui.end_row();
             for (label, before, after) in [
@@ -1198,9 +1222,9 @@ fn show_comparison(
                     Some(before.average_fps),
                     Some(after.average_fps),
                 ),
-                ("1% Low", before.low_fps, after.low_fps),
+                ("FPS в худшем 1% кадров", before.low_fps, after.low_fps),
                 (
-                    "Кадров от 50 мс в минуту",
+                    "Долгие кадры (от 50 мс) за минуту",
                     Some(before.slow_per_minute),
                     Some(after.slow_per_minute),
                 ),
@@ -1219,7 +1243,7 @@ fn show_comparison(
         || result.cancelled
         || (before.seconds - after.seconds).abs() > 5.0;
     if changes_varied {
-        ui.weak("Режим диагностики или длительность отличаются. Для вывода повторите записи в одинаковых условиях.");
+        ui.weak("Длительность или настройки записи показателей ПК отличаются. Повторите замеры в одинаковых условиях.");
     } else if !matches!(
         (before.mode, after.mode),
         (RecordedBoost::On, RecordedBoost::Off) | (RecordedBoost::Off, RecordedBoost::On)
@@ -1233,12 +1257,12 @@ fn show_comparison(
 fn show_result(ui: &mut Ui, result: &capture::Benchmark) {
     let data = &result.capture;
     if result.cancelled {
-        ui.weak("Запись остановлена досрочно. Ниже показан собранный отрезок.");
+        ui.weak("Замер остановлен досрочно. Результаты рассчитаны по записанному отрезку.");
     }
     if let Some(diagnostics) = &result.diagnostics {
         match diagnostics {
             Ok(path) => {
-                ui.label("Снимки нагрузки ПК");
+                ui.label("Файл с показателями ПК (JSON)");
                 ui.add(
                     Label::new(path.display().to_string())
                         .wrap()
@@ -1246,7 +1270,10 @@ fn show_result(ui: &mut Ui, result: &capture::Benchmark) {
                 );
             }
             Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Нагрузка ПК: {error}"));
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("Не удалось записать показатели ПК: {error}"),
+                );
             }
         }
     }
@@ -1254,23 +1281,27 @@ fn show_result(ui: &mut Ui, result: &capture::Benchmark) {
     ui.add_space(12.0);
     ui.label(RichText::new(&result.name).strong());
     ui.label(format!(
-        "Средний FPS {:.1}     1% Low {}     0,1% Low {}",
+        "Средний FPS {:.1}     FPS в худшем 1% кадров {}     FPS в худшем 0,1% кадров {}",
         data.average_fps,
         metric(data.low_1_fps),
         metric(data.low_01_fps)
     ));
-    ui.weak(format!(
-        "PID {} · {} интервалов Present · {} цепочек кадров",
-        result.pid,
-        data.frames_ms.len(),
-        data.swap_chains
-    ));
+    ui.collapsing("Технические сведения", |ui| {
+        ui.label(format!(
+            "ID процесса {} · {} интервалов между кадрами · {} цепочек вывода кадров",
+            result.pid,
+            data.frames_ms.len(),
+            data.swap_chains
+        ));
+    });
     ui.label(format!(
-        "Кадры ≥ 50 мс: {} · суммарно {:.0} мс",
+        "Долгие кадры (от 50 мс) · {} · суммарно {:.0} мс",
         data.slow_frames, data.slow_frames_ms
     ));
     let peak = data.frames_ms.iter().copied().fold(50.0f64, f64::max);
-    ui.label(format!("Время кадра · 0–{peak:.1} мс"));
+    ui.label(format!(
+        "Интервал между кадрами · шкала от 0 до {peak:.1} мс"
+    ));
     let (rect, _) = ui.allocate_exact_size(
         Vec2::new(ui.available_width().max(1.0), 130.0),
         Sense::hover(),
@@ -1294,6 +1325,7 @@ fn show_result(ui: &mut Ui, result: &capture::Benchmark) {
         })
         .collect::<Vec<_>>();
     painter.add(Shape::line(points, Stroke::new(1.4, ACCENT)));
+    ui.label("Файл с результатами замера (CSV)");
     ui.add(
         Label::new(result.csv.display().to_string())
             .wrap()

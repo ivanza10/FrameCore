@@ -35,7 +35,7 @@ fn find_target(executable: &Path) -> Result<u32, String> {
         watch::running(&[target]).map_err(|err| format!("Список процессов недоступен: {err}"))?;
     match sessions.as_slice() {
         [session] => Ok(session.pid),
-        [] => Err("Процесс с этим путём EXE не найден. Запустите игру и укажите игровой EXE, который виден в Диспетчере задач.".into()),
+        [] => Err("Игра с указанным файлом .exe не запущена. Запустите игру и проверьте её путь в Диспетчере задач.".into()),
         _ => Err("Запущено несколько экземпляров игры с этим EXE.".into()),
     }
 }
@@ -101,11 +101,11 @@ pub fn run(
                 let _ = child.kill();
                 let _ = child.wait();
                 break Err(match result {
-                    Err(err) => format!("Ошибка ожидания PresentMon: {err}"),
-                    _ if stop.is_some() => {
-                        "Не удалось корректно завершить отменённый захват PresentMon.".into()
+                    Err(err) => format!("Ошибка при завершении замера (PresentMon): {err}"),
+                    _ if stop.is_some() => "Не удалось остановить запись FPS.".into(),
+                    _ => {
+                        "Замер остановлен, потому что PresentMon не завершил запись вовремя.".into()
                     }
-                    _ => "PresentMon превысил время ожидания. Захват остановлен.".into(),
                 });
             }
         }
@@ -126,7 +126,7 @@ pub fn run(
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break Err(format!("Не удалось отменить захват PresentMon: {err}"));
+                    break Err(format!("Не удалось остановить запись FPS: {err}"));
                 }
             }
         }
@@ -169,7 +169,7 @@ pub fn run(
     });
     let csv = fs::File::open(&path).map_err(|err| {
         if cancelled && err.kind() == std::io::ErrorKind::NotFound {
-            "Запись отменена до получения кадров.".into()
+            "Замер остановлен до записи первого кадра.".into()
         } else {
             format!("Не удалось открыть CSV: {err}")
         }

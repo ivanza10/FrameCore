@@ -110,7 +110,7 @@ impl Booster {
                 "Схема высокой производительности уже активна. FrameCore ничего не менял.".into(),
                 false,
             ),
-            Err(err) => (format!("Не удалось запустить эксперимент: {err}"), true),
+            Err(err) => (format!("Не удалось включить Booster: {err}"), true),
         };
         self.record(message, failed);
         !failed && self.pending.is_some()
@@ -136,7 +136,7 @@ impl Booster {
         match result {
             Ok(message) => self.record(message.into(), false),
             Err(err) => self.record(
-                format!("Восстановление схемы не подтверждено. Журнал сохранён. {err}"),
+                format!("Windows не подтвердила возврат прежней схемы питания. Можно повторить попытку. {err}"),
                 true,
             ),
         }
@@ -152,7 +152,7 @@ impl Booster {
         // Windows fills the power-status structure, including whether AC is connected.
         if unsafe { GetSystemPowerStatus(&mut power) } == 0 || power.ACLineStatus != 1 {
             return Err(io::Error::other(
-                "Для эксперимента требуется питание от сети.",
+                "Подключите компьютер к сети, чтобы включить Booster.",
             ));
         }
         let original = active_scheme()?;
