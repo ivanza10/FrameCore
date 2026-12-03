@@ -1,0 +1,17 @@
+[package]
+name = "framecore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+framecore-metrics = { path = "../metrics" }
+keyvalues-parser = "0.2.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk", "gpu"] }
+tempfile = "3"
+winreg = "0.56"
+wmi = "0.18.4"
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }

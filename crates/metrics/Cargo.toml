@@ -1,0 +1,8 @@
+[package]
+name = "framecore-metrics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+csv = "1.4"
