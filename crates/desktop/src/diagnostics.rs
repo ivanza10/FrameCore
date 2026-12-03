@@ -1,3 +1,4 @@
+use crate::booster;
 use serde::Serialize;
 use std::{
     io::{self, Write},
@@ -121,6 +122,7 @@ struct ProcessSample {
     executable_name: String,
     cpu_percent_one_logical_core: f32,
     working_set_bytes: Option<u64>,
+    private_commit_bytes: Option<u64>,
     io_read_bytes_per_second: f64,
     io_write_bytes_per_second: f64,
 }
@@ -158,6 +160,8 @@ struct Report {
     schema_version: u8,
     qpc_ticks_per_second: i64,
     game_pid: u32,
+    power_plan_at_start: Option<String>,
+    power_plan_at_end: Option<String>,
     samples: Vec<Sample>,
 }
 
@@ -189,6 +193,8 @@ impl Recorder {
                 schema_version: 1,
                 qpc_ticks_per_second: frequency,
                 game_pid,
+                power_plan_at_start: booster::current_plan_name().ok(),
+                power_plan_at_end: None,
                 samples: Vec::new(),
             },
             system,
@@ -218,12 +224,14 @@ impl Recorder {
             .map(|p| {
                 let io = p.disk_usage();
                 let working_set = p.memory();
+                let private_commit = p.virtual_memory();
                 ProcessSample {
                     pid: p.pid().as_u32(),
                     start_time_unix_s: p.start_time(),
                     executable_name: p.name().to_string_lossy().into_owned(),
                     cpu_percent_one_logical_core: p.cpu_usage(),
                     working_set_bytes: (working_set != 0).then_some(working_set),
+                    private_commit_bytes: (private_commit != 0).then_some(private_commit),
                     io_read_bytes_per_second: io.read_bytes as f64 / elapsed,
                     io_write_bytes_per_second: io.written_bytes as f64 / elapsed,
                 }
@@ -263,12 +271,13 @@ impl Recorder {
         Ok(())
     }
 
-    pub fn save(self, path: &Path) -> io::Result<()> {
+    pub fn save(mut self, path: &Path) -> io::Result<()> {
         if self.report.samples.is_empty() {
             return Err(io::Error::other(
                 "Недостаточно данных для диагностики нагрузки.",
             ));
         }
+        self.report.power_plan_at_end = booster::current_plan_name().ok();
         let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -312,6 +321,17 @@ fn top_processes(mut samples: Vec<ProcessSample>, game_pid: u32) -> Vec<ProcessS
             .then(a.pid.cmp(&b.pid))
     });
     selected.extend(samples.drain(..TOP.min(samples.len())));
+    samples.sort_unstable_by(|a, b| {
+        b.private_commit_bytes
+            .cmp(&a.private_commit_bytes)
+            .then(a.pid.cmp(&b.pid))
+    });
+    let memory_count = samples
+        .iter()
+        .take(TOP)
+        .take_while(|sample| sample.private_commit_bytes.is_some())
+        .count();
+    selected.extend(samples.drain(..memory_count));
     if let Some(game) = samples.into_iter().find(|sample| sample.pid == game_pid) {
         selected.push(game);
     }

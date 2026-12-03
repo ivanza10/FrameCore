@@ -171,8 +171,10 @@ enum Event {
     Sessions(watch::State),
     BoostStatus(boost_session::Status),
     MemorySnapshot(bool, Result<memory_check::Snapshot, String>),
-    Hardware(Result<hardware::Hardware, String>),
-    Usage(hardware::Usage),
+    OwnMemoryTrim(Result<memory_check::OwnTrim, String>),
+    OpenWindows(Result<Vec<watch::Session>, String>),
+    Hardware(u64, Result<hardware::Hardware, String>),
+    Usage(u64, hardware::Usage),
     Benchmark(Result<capture::Benchmark, String>),
 }
 
@@ -245,6 +247,7 @@ struct App {
     events: Receiver<Event>,
     sender: Sender<Event>,
     sample: Option<Sender<()>>,
+    sampler_generation: u64,
     sample_pending: bool,
     last_sample: Instant,
     inventory_pending: bool,
@@ -267,6 +270,7 @@ struct App {
     memory_after: Option<memory_check::Snapshot>,
     memory_pending: bool,
     memory_error: Option<String>,
+    own_trim: Option<memory_check::OwnTrim>,
     baseline: Option<Baseline>,
     recorded_boost: RecordedBoost,
     games: Vec<catalog::Game>,
@@ -276,6 +280,8 @@ struct App {
     executable: String,
     manual_name: String,
     manual_executable: String,
+    open_windows: Option<Result<Vec<watch::Session>, String>>,
+    windows_pending: bool,
     presentmon: String,
     seconds: u64,
     collect_diagnostics: bool,
@@ -308,6 +314,7 @@ impl App {
             events,
             sender,
             sample: None,
+            sampler_generation: 0,
             sample_pending: false,
             last_sample: Instant::now(),
             inventory_pending: true,
@@ -330,6 +337,7 @@ impl App {
             memory_after: None,
             memory_pending: false,
             memory_error: None,
+            own_trim: None,
             baseline: None,
             recorded_boost: RecordedBoost::Unknown,
             games: Vec::new(),
@@ -339,6 +347,8 @@ impl App {
             executable: String::new(),
             manual_name: String::new(),
             manual_executable: String::new(),
+            open_windows: None,
+            windows_pending: false,
             presentmon: capture::packaged_presentmon()
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
@@ -366,6 +376,10 @@ impl App {
         if self.sample_pending || matches!(self.hardware, Some(Err(_))) {
             return;
         }
+        if self.sample.is_none() {
+            self.sampler_generation = self.sampler_generation.wrapping_add(1);
+        }
+        let generation = self.sampler_generation;
         let sample = self.sample.get_or_insert_with(|| {
             let (sample, requests) = mpsc::channel::<()>();
             let (system_sender, system_ctx) = (self.sender.clone(), ctx.clone());
@@ -373,18 +387,38 @@ impl App {
                 let (mut scanner, hardware) = match hardware::Scanner::new() {
                     Ok(pair) => pair,
                     Err(error) => {
-                        post(&system_sender, &system_ctx, Event::Hardware(Err(error)));
+                        post(
+                            &system_sender,
+                            &system_ctx,
+                            Event::Hardware(generation, Err(error)),
+                        );
                         return;
                     }
                 };
-                post(&system_sender, &system_ctx, Event::Hardware(Ok(hardware)));
+                post(
+                    &system_sender,
+                    &system_ctx,
+                    Event::Hardware(generation, Ok(hardware)),
+                );
                 while requests.recv().is_ok() {
-                    post(&system_sender, &system_ctx, Event::Usage(scanner.sample()));
+                    post(
+                        &system_sender,
+                        &system_ctx,
+                        Event::Usage(generation, scanner.sample()),
+                    );
                 }
             });
             sample
         });
         self.sample_pending = sample.send(()).is_ok();
+    }
+
+    fn release_sampler(&mut self) {
+        if self.sample.take().is_some() {
+            self.sample_pending = false;
+            self.hardware = None;
+            self.usage = None;
+        }
     }
 
     fn select(&mut self, index: usize) {
@@ -412,6 +446,10 @@ impl App {
     }
 
     fn start(&mut self, ctx: &Context) {
+        if self.memory_pending {
+            self.error = Some("Дождитесь завершения операции с памятью.".into());
+            return;
+        }
         let (executable, name) = if let Some(session) = self.automatic_recording_target() {
             (session.executable.clone(), session.name.clone())
         } else if let Some(executable) = catalog::exe_path(&self.executable) {
@@ -484,9 +522,78 @@ impl App {
                 self.manual_error = None;
                 self.manual_name.clear();
                 self.manual_executable.clear();
+                self.open_windows = None;
                 self.refresh_games(ctx);
             }
             Err(err) => self.manual_error = Some(format!("Не удалось сохранить игру: {err}")),
+        }
+    }
+
+    fn scan_open_windows(&mut self, ctx: &Context) {
+        self.windows_pending = true;
+        let (sender, ctx) = (self.sender.clone(), ctx.clone());
+        thread::spawn(move || {
+            let windows = watch::open_windows().map_err(|error| error.to_string());
+            post(&sender, &ctx, Event::OpenWindows(windows));
+        });
+    }
+
+    fn window_picker(&mut self, ui: &mut Ui) {
+        if ui
+            .add_enabled(
+                !self.windows_pending,
+                egui::Button::new("Выбрать из открытых окон"),
+            )
+            .clicked()
+        {
+            self.scan_open_windows(ui.ctx());
+        }
+        if self.windows_pending {
+            ui.weak("Ищем открытые окна…");
+            return;
+        }
+        let Some(windows) = &self.open_windows else {
+            return;
+        };
+        match windows {
+            Ok(windows) if windows.is_empty() => {
+                ui.weak("Окна с доступным путём к файлу не найдены.");
+            }
+            Ok(windows) => {
+                ui.weak(
+                    "Выберите окно самой игры. Выбранный путь можно проверить перед добавлением.",
+                );
+                let mut selected = None;
+                ComboBox::from_id_salt("choose_running_window")
+                    .selected_text("Открытые окна")
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for window in windows {
+                            let executable = window.executable.file_name().unwrap_or_default();
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    format!("{} · {}", window.name, executable.to_string_lossy()),
+                                )
+                                .clicked()
+                            {
+                                selected = Some(window);
+                            }
+                        }
+                    });
+                if let Some(window) = selected {
+                    self.manual_name = window.name.clone();
+                    self.manual_executable = window.executable.display().to_string();
+                    self.manual_error = None;
+                    self.open_windows = None;
+                }
+            }
+            Err(error) => {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("Не удалось прочитать список окон: {error}"),
+                );
+            }
         }
     }
 
@@ -753,6 +860,18 @@ impl App {
         });
     }
 
+    fn trim_own_memory(&mut self, ctx: &Context) {
+        self.memory_pending = true;
+        self.memory_error = None;
+        self.own_trim = None;
+        self.release_sampler();
+        let (sender, ctx) = (self.sender.clone(), ctx.clone());
+        thread::spawn(move || {
+            let result = memory_check::trim_own_working_set().map_err(|error| error.to_string());
+            post(&sender, &ctx, Event::OwnMemoryTrim(result));
+        });
+    }
+
     fn memory_check(&mut self, ui: &mut Ui) {
         ui.weak("Измерьте доступную память до и после изменения. Например, закройте ненужную программу между замерами.");
         ui.add_enabled_ui(!self.memory_pending && self.started.is_none(), |ui| {
@@ -778,6 +897,17 @@ impl App {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         if let Some(before) = &self.memory_before {
+            let pressure = match before.low_memory {
+                Some(true) => "Windows сообщила о нехватке доступной RAM.",
+                Some(false) => "На момент снимка сигнал нехватки RAM от Windows был выключен.",
+                None => "Сигнал давления на память недоступен.",
+            };
+            ui.weak(pressure);
+            ui.label(format!(
+                "Подтверждённая виртуальная память (commit) · {} из {} ГиБ",
+                hardware::gib(before.memory.commit_bytes),
+                hardware::gib(before.memory.commit_limit_bytes),
+            ));
             ui.label(format!(
                 "До изменения доступно {} ГиБ",
                 hardware::gib(before.memory.available_bytes)
@@ -803,20 +933,40 @@ impl App {
                 ui.weak("Разница относится ко всему ПК. Windows и другие процессы могут менять расход памяти между снимками.");
             }
             ui.collapsing(
-                "Программы с наибольшим расходом памяти в первом замере",
+                "Процессы с наибольшим частным commit",
                 |ui| {
                     for process in &before.largest_processes {
                         ui.label(format!(
-                            "{} · PID {} · {} МиБ",
+                            "{} · PID {} · в RAM {} МиБ · частный commit {} МиБ",
                             process.name,
                             process.pid,
-                            process.bytes / 1_048_576
+                            process.bytes / 1_048_576,
+                            process.private_bytes / 1_048_576,
                         ));
                     }
                     ui.weak("Часть этой памяти может использоваться несколькими программами.");
                 },
             );
         }
+        ui.collapsing("Эксперимент с памятью FrameCore", |ui| {
+            ui.weak("Windows вытеснит часть страниц только из памяти FrameCore. При повторном обращении страницы могут вернуться. Это проверка рабочего набора, её лучше проводить вне игры.");
+            let no_detected_games = matches!(&self.sessions, Some((_, Ok(games))) if games.is_empty());
+            if ui.add_enabled(
+                no_detected_games && !self.memory_pending && self.started.is_none(),
+                egui::Button::new("Сократить рабочий набор FrameCore"),
+            ).clicked() {
+                self.trim_own_memory(ui.ctx());
+            }
+            if let Some(result) = &self.own_trim {
+                ui.label(format!(
+                    "Рабочий набор FrameCore · {} → {} МиБ",
+                    result.resident_before_bytes / 1_048_576, result.resident_after_bytes / 1_048_576,
+                ));
+                if let Some(delta) = result.available_delta_bytes {
+                    ui.weak(format!("Изменение доступной RAM всего ПК · {:+.1} МиБ", delta as f64 / 1_048_576.0));
+                }
+            }
+        });
     }
 
     fn booster(&mut self, ui: &mut Ui) {
@@ -1032,6 +1182,7 @@ impl App {
                 ui.weak("Добавьте файл .exe самой игры, чтобы FrameCore узнавал её при запуске. Чтобы найти файл, откройте «Подробности» в Диспетчере задач, нажмите правой кнопкой на процессе игры и выберите «Открыть расположение файла».");
                 let can_edit = !self.inventory_pending && self.started.is_none();
                 ui.add_enabled_ui(can_edit, |ui| {
+                    self.window_picker(ui);
                     ui.label("Путь к файлу игры (.exe)");
                     ui.add(TextEdit::singleline(&mut self.manual_executable)
                         .desired_width(f32::INFINITY)
@@ -1401,16 +1552,35 @@ impl eframe::App for App {
                         Err(error) => self.memory_error = Some(error),
                     }
                 }
-                Event::Hardware(hardware) => {
-                    if hardware.is_err() {
-                        self.sample_pending = false;
-                    }
-                    self.hardware = Some(hardware);
+                Event::OpenWindows(windows) => {
+                    self.windows_pending = false;
+                    self.open_windows = Some(windows);
                 }
-                Event::Usage(usage) => {
-                    self.sample_pending = false;
-                    self.last_sample = Instant::now();
-                    self.usage = Some(usage);
+                Event::OwnMemoryTrim(result) => {
+                    self.memory_pending = false;
+                    match result {
+                        Ok(trim) => self.own_trim = Some(trim),
+                        Err(error) => {
+                            self.memory_error = Some(format!(
+                                "Не удалось сократить рабочий набор FrameCore: {error}"
+                            ))
+                        }
+                    }
+                }
+                Event::Hardware(generation, hardware) => {
+                    if self.sample.is_some() && self.sampler_generation == generation {
+                        if hardware.is_err() {
+                            self.sample_pending = false;
+                        }
+                        self.hardware = Some(hardware);
+                    }
+                }
+                Event::Usage(generation, usage) => {
+                    if self.sample.is_some() && self.sampler_generation == generation {
+                        self.sample_pending = false;
+                        self.last_sample = Instant::now();
+                        self.usage = Some(usage);
+                    }
                 }
                 Event::Benchmark(result) => {
                     self.started = None;
@@ -1445,9 +1615,9 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.exit_message = true;
         }
-        if !minimized
-            && !self.window_hidden
-            && self.page == Page::System
+        if minimized || self.window_hidden || self.page != Page::System || self.started.is_some() {
+            self.release_sampler();
+        } else if !self.memory_pending
             && (self.sample.is_none() || self.last_sample.elapsed() >= hardware::SAMPLE_INTERVAL)
         {
             self.request_sample(ctx);
@@ -1474,6 +1644,9 @@ impl eframe::App for App {
                             ] {
                                 if design::tab(ui, title, page == self.page, tab_width).clicked() {
                                     self.page = page;
+                                    if page != Page::System {
+                                        self.release_sampler();
+                                    }
                                 }
                             }
                         },

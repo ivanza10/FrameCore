@@ -31,6 +31,7 @@ pub fn battlestate_name(executable: &OsStr) -> Option<&'static str> {
 pub fn known_steam_executable(app_id: &str, directory: &Path) -> Option<PathBuf> {
     let relative = match app_id {
         "570" => "game/bin/win64/dota2.exe",
+        "730" => "game/bin/win64/cs2.exe",
         _ => return None,
     };
     let executable = directory.join(relative);
@@ -84,7 +85,37 @@ fn is_game_executable(path: &Path, unity_install: bool) -> bool {
     };
     let mut data = stem.to_os_string();
     data.push("_Data");
-    unity_install && path.with_file_name(data).is_dir()
+    (unity_install && path.with_file_name(data).is_dir()) || is_unreal_shipping(path, stem)
+}
+
+fn is_unreal_shipping(path: &Path, stem: &OsStr) -> bool {
+    let Some(stem) = stem.to_str() else {
+        return false;
+    };
+    let lower = stem.to_ascii_lowercase();
+    let Some(project_name) = lower.strip_suffix("-win64-shipping") else {
+        return false;
+    };
+    let Some(win64) = path.parent() else {
+        return false;
+    };
+    let Some(binaries) = win64.parent() else {
+        return false;
+    };
+    let Some(project) = binaries.parent() else {
+        return false;
+    };
+    win64
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Win64"))
+        && binaries
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Binaries"))
+        && project
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(project_name))
+        && !project_name.contains("crashreport")
+        && project.join("Content/Paks").is_dir()
 }
 
 fn is_link(entry: &DirEntry) -> bool {
@@ -154,6 +185,29 @@ mod tests {
             battlestate_name(OsStr::new("ESCAPEFROMTARKOVARENA.EXE")),
             Some("Escape from Tarkov: Arena")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn confirms_cs2_and_packaged_unreal_games_without_the_bootstrapper() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        let steam = root.join("steam");
+        let cs2 = steam.join("game/bin/win64/cs2.exe");
+        fs::create_dir_all(cs2.parent().unwrap())?;
+        File::create(&cs2)?;
+        assert_eq!(known_steam_executable("730", &steam), Some(cs2));
+
+        let install = root.join("Unreal");
+        let project = install.join("Example");
+        let player = project.join("Binaries/Win64/Example-Win64-Shipping.exe");
+        fs::create_dir_all(player.parent().unwrap())?;
+        fs::create_dir_all(project.join("Content/Paks"))?;
+        File::create(&player)?;
+        File::create(install.join("Example.exe"))?;
+        File::create(player.with_file_name("Another-Win64-Shipping.exe"))?;
+        File::create(player.with_file_name("CrashReportClient.exe"))?;
+        assert_eq!(find_executables(&install), [player]);
         Ok(())
     }
 }

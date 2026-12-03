@@ -161,9 +161,7 @@ impl Booster {
         if is_razer_cortex_plan(&original_name) {
             return Ok(PlanChange::PreserveCortex);
         }
-        let mut power = SYSTEM_POWER_STATUS::default();
-        // Windows fills the power-status structure, including whether AC is connected.
-        if unsafe { GetSystemPowerStatus(&mut power) } == 0 || power.ACLineStatus != 1 {
+        if !ac_powered() {
             return Err(io::Error::other(
                 "Подключите компьютер к сети, чтобы включить Booster.",
             ));
@@ -317,6 +315,12 @@ fn scheme_name(id: u128) -> io::Result<String> {
     }
     let end = text.iter().position(|&n| n == 0).unwrap_or(text.len());
     Ok(String::from_utf16_lossy(&text[..end]))
+}
+
+pub fn ac_powered() -> bool {
+    let mut power = SYSTEM_POWER_STATUS::default();
+    // Windows fills the power-status structure, including whether AC is connected.
+    (unsafe { GetSystemPowerStatus(&mut power) } != 0) && power.ACLineStatus == 1
 }
 
 pub fn current_plan_name() -> io::Result<String> {

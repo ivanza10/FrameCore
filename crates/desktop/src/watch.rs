@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     io,
     mem::size_of,
@@ -11,7 +12,7 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_NO_MORE_FILES, FILETIME, INVALID_HANDLE_VALUE},
+    Foundation::{ERROR_NO_MORE_FILES, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM},
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -21,6 +22,9 @@ use windows_sys::Win32::{
             GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
         },
+    },
+    UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
     },
 };
 
@@ -82,6 +86,15 @@ pub fn watch(targets: Receiver<Vec<Target>>, mut report: impl FnMut(State)) {
 }
 
 pub fn running(targets: &[Target]) -> io::Result<Vec<Session>> {
+    let mut by_name = BTreeMap::<OsString, Vec<&Target>>::new();
+    for target in targets {
+        if let Some(name) = target.executable.file_name() {
+            by_name
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(target);
+        }
+    }
     // This snapshot contains process identities only, without CPU, memory or I/O counters.
     let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if handle == INVALID_HANDLE_VALUE {
@@ -103,17 +116,10 @@ pub fn running(targets: &[Target]) -> io::Result<Vec<Session>> {
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(entry.szExeFile.len());
-        let filename = OsString::from_wide(&entry.szExeFile[..end]);
-        let candidates = targets.iter().filter(|target| {
-            target
-                .executable
-                .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&filename))
-        });
-        let mut candidates = candidates.peekable();
-        if candidates.peek().is_some()
+        let filename = OsString::from_wide(&entry.szExeFile[..end]).to_ascii_lowercase();
+        if let Some(candidates) = by_name.get(&filename)
             && let Some((actual, started)) = process_identity(entry.th32ProcessID, &mut path_buffer)
-            && let Some(target) = candidates.find(|target| target.executable == actual)
+            && let Some(target) = candidates.iter().find(|target| target.executable == actual)
         {
             found.push(Session {
                 name: target.name.clone(),
@@ -130,6 +136,58 @@ pub fn running(targets: &[Target]) -> io::Result<Vec<Session>> {
     }
     found.sort_unstable();
     Ok(found)
+}
+
+pub fn open_windows() -> io::Result<Vec<Session>> {
+    unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> i32 {
+        // EnumWindows calls back synchronously on the calling thread.
+        let titles = unsafe { &mut *(data as *mut BTreeMap<u32, String>) };
+        if unsafe { IsWindowVisible(window) } == 0
+            || !unsafe { GetWindow(window, GW_OWNER) }.is_null()
+        {
+            return 1;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        if pid == 0 || pid == std::process::id() || titles.contains_key(&pid) {
+            return 1;
+        }
+        let mut text = [0u16; 512];
+        let length = unsafe { GetWindowTextW(window, text.as_mut_ptr(), text.len() as i32) };
+        if length > 0 {
+            let title = String::from_utf16_lossy(&text[..length as usize]);
+            if !title.trim().is_empty() {
+                titles.insert(pid, title);
+            }
+        }
+        1
+    }
+
+    let mut titles = BTreeMap::new();
+    if unsafe {
+        EnumWindows(
+            Some(collect),
+            (&mut titles as *mut BTreeMap<u32, String>) as LPARAM,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0u16; 32_768];
+    let mut windows = titles
+        .into_iter()
+        .filter_map(|(pid, name)| {
+            let (executable, started) = process_identity(pid, &mut buffer)?;
+            Some(Session {
+                name,
+                pid,
+                executable,
+                started,
+            })
+        })
+        .collect::<Vec<_>>();
+    windows.sort_unstable();
+    Ok(windows)
 }
 
 fn process_identity(pid: u32, buffer: &mut [u16]) -> Option<(PathBuf, u64)> {

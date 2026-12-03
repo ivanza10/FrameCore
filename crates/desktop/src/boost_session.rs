@@ -1,5 +1,5 @@
 use crate::{
-    booster::Booster,
+    booster::{Booster, ac_powered},
     catalog::data_dir,
     power_trial::{AutomaticAction, automatic_action},
     watch,
@@ -15,6 +15,7 @@ use std::{
 
 const MANUAL_LIMIT: Duration = Duration::from_secs(60 * 60);
 const CHECK_INTERVAL: Duration = Duration::from_secs(3);
+const DETECTION_GRACE: Duration = Duration::from_secs(9);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -86,6 +87,7 @@ struct Session {
     automatic: bool,
     suppressed: bool,
     games: Vec<watch::Session>,
+    detection_lost_at: Option<Instant>,
     preference: io::Result<PathBuf>,
     setting_error: Option<String>,
 }
@@ -102,6 +104,7 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
         automatic: setting.as_ref().copied().unwrap_or(false),
         suppressed: false,
         games: Vec::new(),
+        detection_lost_at: None,
         preference,
         setting_error: setting.err().map(|err| err.to_string()),
     };
@@ -185,9 +188,10 @@ impl Session {
     }
 
     fn update_games(&mut self, state: watch::State) {
-        self.check_active();
         match state.1 {
             Ok(games) => {
+                self.detection_lost_at = None;
+                self.check_active();
                 self.games = games;
                 if self.games.is_empty() {
                     self.suppressed = false;
@@ -204,11 +208,8 @@ impl Session {
                 self.reconcile();
             }
             Err(_) => {
-                self.games.clear();
-                if matches!(self.active, Some(Run::Automatic)) {
-                    self.stop();
-                    self.suppressed = true;
-                }
+                self.detection_lost_at.get_or_insert_with(Instant::now);
+                self.check_active();
             }
         }
     }
@@ -221,7 +222,7 @@ impl Session {
         match automatic_action(
             self.automatic,
             self.active.is_some(),
-            !self.games.is_empty(),
+            !self.games.is_empty() && (self.detection_lost_at.is_none() || self.active.is_some()),
             self.suppressed,
         ) {
             AutomaticAction::Start if !device.pending() => {
@@ -248,7 +249,7 @@ impl Session {
         {
             self.active = Some(Run::Manual {
                 until: Instant::now() + MANUAL_LIMIT,
-                following_games: !self.games.is_empty(),
+                following_games: self.detection_lost_at.is_none() && !self.games.is_empty(),
             });
         }
     }
@@ -268,7 +269,11 @@ impl Session {
                 .device
                 .as_ref()
                 .is_ok_and(|device| device.applied_now());
-            if expired || !applied {
+            let detection_timeout = matches!(active, Run::Automatic)
+                && self
+                    .detection_lost_at
+                    .is_some_and(|lost| lost.elapsed() >= DETECTION_GRACE);
+            if expired || !applied || detection_timeout || !ac_powered() {
                 self.stop();
             }
         }
