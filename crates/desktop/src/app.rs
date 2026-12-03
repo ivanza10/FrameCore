@@ -1,4 +1,4 @@
-use crate::{capture, catalog, hardware, watch};
+use crate::{booster, capture, catalog, hardware, watch};
 use eframe::egui::{
     self, Color32, ComboBox, Context, Frame, Label, Pos2, RichText, ScrollArea, Sense, Shape,
     Stroke, TextEdit, Ui, Vec2, ViewportBuilder, ViewportCommand, Visuals,
@@ -35,6 +35,7 @@ pub fn run() -> eframe::Result {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Games,
+    Booster,
     System,
 }
 
@@ -60,6 +61,8 @@ struct App {
     folder_error: Option<String>,
     watch_targets: Sender<Vec<watch::Target>>,
     sessions: Option<watch::State>,
+    booster: Result<booster::Booster, String>,
+    booster_target: Option<watch::Session>,
     games: Vec<catalog::Game>,
     selected: Option<usize>,
     executable: String,
@@ -115,6 +118,8 @@ impl App {
             folder_error: None,
             watch_targets,
             sessions: None,
+            booster: booster::Booster::open().map_err(|err| err.to_string()),
+            booster_target: None,
             games: Vec::new(),
             selected: None,
             executable: String::new(),
@@ -469,6 +474,68 @@ impl App {
         }
     }
 
+    fn booster(&mut self, ui: &mut Ui) {
+        ui.heading("Game Booster");
+        ui.label("Проверка схемы «Высокая производительность»");
+        ui.weak("Включается по кнопке для текущей игры. Может повысить энергопотребление. Влияние на FPS предстоит измерить.");
+        ui.add_space(8.0);
+        match booster::current_plan_name() {
+            Ok(name) => {
+                ui.label(format!("Активная схема: {name}"));
+            }
+            Err(err) => {
+                ui.weak(format!("Схема питания недоступна: {err}"));
+            }
+        }
+        let Ok(booster) = &mut self.booster else {
+            if let Err(error) = &self.booster {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            return;
+        };
+
+        if booster.pending() {
+            if let Some(target) = &self.booster_target {
+                ui.label(format!("Эксперимент для игры «{}»", target.name));
+            }
+            if ui.button("Восстановить исходную схему").clicked() {
+                booster.restore();
+                if !booster.pending() {
+                    self.booster_target = None;
+                }
+            }
+        } else {
+            let session = match &self.sessions {
+                Some((_, Ok(sessions))) => match sessions.as_slice() {
+                    [session] => Some(session),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if session.is_none() {
+                ui.weak("Для эксперимента запустите одну распознаваемую игру.");
+            }
+            if ui
+                .add_enabled(
+                    session.is_some() && self.started.is_none(),
+                    egui::Button::new("Испытать схему для этой игры"),
+                )
+                .clicked()
+                && let Some(session) = session
+                && booster.start(&session.name)
+            {
+                self.booster_target = Some(session.clone());
+            }
+        }
+        if let Some((notice, failed)) = booster.notice() {
+            if failed {
+                ui.colored_label(ui.visuals().error_fg_color, notice);
+            } else {
+                ui.label(notice);
+            }
+        }
+    }
+
     fn system(&mut self, ui: &mut Ui) {
         ui.heading("Состояние системы");
         if let (Some(Ok(hw)), Some(usage)) = (&self.hardware, &self.usage) {
@@ -592,7 +659,19 @@ impl eframe::App for App {
                     self.inventory_pending = false;
                     self.inventory_error = error;
                 }
-                Event::Sessions(state) => self.sessions = Some(state),
+                Event::Sessions(state) => {
+                    if let Some(target) = &self.booster_target
+                        && !state.1.as_ref().is_ok_and(|sessions| {
+                            sessions.iter().any(|session| session.same_instance(target))
+                        })
+                    {
+                        self.booster_target = None;
+                        if let Ok(booster) = &mut self.booster {
+                            booster.restore();
+                        }
+                    }
+                    self.sessions = Some(state);
+                }
                 Event::Hardware(hardware) => self.hardware = Some(hardware),
                 Event::Usage(usage) => {
                     self.sample_pending = false;
@@ -615,8 +694,12 @@ impl eframe::App for App {
                 i.viewport().close_requested(),
             )
         });
-        if closing && self.started.is_some() {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        if closing {
+            if self.started.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            } else if let Ok(booster) = &mut self.booster {
+                booster.restore();
+            }
         }
         if !minimized
             && self.page == Page::System
@@ -635,6 +718,7 @@ impl eframe::App for App {
                     ui.label(RichText::new("FrameCore").size(24.0).strong());
                     ui.add_space(18.0);
                     ui.selectable_value(&mut self.page, Page::Games, "Игры и бенчмарки");
+                    ui.selectable_value(&mut self.page, Page::Booster, "Booster");
                     ui.selectable_value(&mut self.page, Page::System, "Система");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -661,6 +745,7 @@ impl eframe::App for App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
                         Page::Games => self.games(ui),
+                        Page::Booster => self.booster(ui),
                         Page::System => self.system(ui),
                     });
             });
