@@ -1,6 +1,6 @@
 {
-  "version": "0.6.12",
-  "sha256": "207a0988ea532753dd4897afef1d1871ed5ca25c754ece87113055041c07c454",
-  "git_blob": "228b7bf77eecd0b28b042f9b5b889f35f4f33ce3",
+  "version": "0.6.13",
+  "sha256": "6290456b3fe085edd94a258f45a86d09c1774999be89f6191fb841a5c1a980b0",
+  "git_blob": "e046496237ef376ef359d07fed1555acda3295d5",
   "presentmon": "PresentMon-2.6.0-x64.exe"
 }
