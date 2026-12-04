@@ -113,55 +113,64 @@ impl Drop for ThreadImpersonation {
     }
 }
 
+impl ThreadImpersonation {
+    fn with_memory_privilege() -> Result<Self, String> {
+        // Enable the privilege on this thread's impersonation token only.
+        if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        let impersonation = Self;
+        let mut token = std::ptr::null_mut();
+        if unsafe {
+            OpenThreadToken(
+                GetCurrentThread(),
+                TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
+                1,
+                &mut token,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let mut luid = LUID::default();
+        let privilege = windows_sys::core::w!("SeProfileSingleProcessPrivilege");
+        if unsafe { LookupPrivilegeValueW(std::ptr::null(), privilege, &mut luid) } == 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        let privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        if unsafe {
+            AdjustTokenPrivileges(
+                token.as_raw_handle(),
+                0,
+                &privileges,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        if unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED {
+            return Err("Для очистки кэша RAM нужны права администратора.".into());
+        }
+        Ok(impersonation)
+    }
+}
+
+pub fn can_trim_standby() -> bool {
+    ThreadImpersonation::with_memory_privilege().is_ok()
+}
+
 pub fn trim_low_priority_standby() -> Result<StandbyTrim, String> {
-    // Enable the privilege on this thread's impersonation token only.
-    if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
-        return Err(io::Error::last_os_error().to_string());
-    }
-    let _impersonation = ThreadImpersonation;
-    let mut token = std::ptr::null_mut();
-    if unsafe {
-        OpenThreadToken(
-            GetCurrentThread(),
-            TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
-            1,
-            &mut token,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error().to_string());
-    }
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    let mut luid = LUID::default();
-    let privilege = windows_sys::core::w!("SeProfileSingleProcessPrivilege");
-    if unsafe { LookupPrivilegeValueW(std::ptr::null(), privilege, &mut luid) } == 0 {
-        return Err(io::Error::last_os_error().to_string());
-    }
-    let privileges = TOKEN_PRIVILEGES {
-        PrivilegeCount: 1,
-        Privileges: [LUID_AND_ATTRIBUTES {
-            Luid: luid,
-            Attributes: SE_PRIVILEGE_ENABLED,
-        }],
-    };
-    if unsafe {
-        AdjustTokenPrivileges(
-            token.as_raw_handle(),
-            0,
-            &privileges,
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error().to_string());
-    }
-    if unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED {
-        return Err(
-            "Для теста очистки standby-кэша запустите FrameCore от имени администратора.".into(),
-        );
-    }
+    let _impersonation = ThreadImpersonation::with_memory_privilege()?;
     let available_before_bytes = memory().map(|snapshot| snapshot.available_bytes);
     let before_qpc = crate::diagnostics::qpc().ok();
     const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;

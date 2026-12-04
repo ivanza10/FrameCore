@@ -566,8 +566,8 @@ impl App {
             .boost_status
             .as_ref()
             .ok_or("Дождитесь статуса Booster.")?;
-        if status.auto_trim {
-            return Err("Отключите автоочистку в Game Boost перед сравнением. В серии очистка запускается по расписанию прогона.".into());
+        if status.auto_trim && status.can_trim {
+            return Err("Перед серией отключите автоочистку во вкладке «Ускорение». Серия сама управляет очисткой по сценарию прогона.".into());
         }
         if profile.requires_framecore() {
             if boost != RecordedBoost::On {
@@ -758,7 +758,7 @@ impl App {
         });
     }
 
-    fn window_picker(&mut self, ui: &mut Ui) {
+    fn window_picker(&mut self, ui: &mut Ui, closing: bool) {
         if ui
             .add_enabled(
                 !self.windows_pending,
@@ -780,11 +780,13 @@ impl App {
                 ui.weak("Окна с доступным путём к файлу не найдены.");
             }
             Ok(windows) => {
-                ui.weak(
-                    "Выберите окно самой игры. Выбранный путь можно проверить перед добавлением.",
-                );
+                ui.weak(if closing {
+                    "Выберите фоновое приложение, которое можно закрыть во время игры."
+                } else {
+                    "Выберите окно самой игры. Выбранный путь можно проверить перед добавлением."
+                });
                 let mut selected = None;
-                ComboBox::from_id_salt("choose_running_window")
+                ComboBox::from_id_salt(("choose_running_window", closing))
                     .selected_text("Открытые окна")
                     .width(ui.available_width())
                     .show_ui(ui, |ui| {
@@ -802,9 +804,14 @@ impl App {
                         }
                     });
                 if let Some(window) = selected {
-                    self.manual_name = window.name.clone();
-                    self.manual_executable = window.executable.display().to_string();
-                    self.manual_error = None;
+                    let path = window.executable.display().to_string();
+                    if closing {
+                        self.closing_exe = path;
+                    } else {
+                        self.manual_name = window.name.clone();
+                        self.manual_executable = path;
+                        self.manual_error = None;
+                    }
                     self.open_windows = None;
                 }
             }
@@ -1433,6 +1440,10 @@ impl App {
             .boost_status
             .as_ref()
             .is_some_and(|status| status.automatic);
+        let recommended = self
+            .boost_status
+            .as_ref()
+            .is_some_and(|status| status.recommended);
         let comparison_hold = self
             .boost_status
             .as_ref()
@@ -1450,7 +1461,7 @@ impl App {
         let (text, color, filled) = match mode {
             None => ("Проверяем состояние Booster…", muted, false),
             Some(Mode::Off | Mode::Waiting) if running => {
-                ("Сеанс ждёт выбранных фоновых задач", accent, false)
+                ("Игра запущена · ждём подходящих задач", accent, false)
             }
             Some(Mode::Off) => ("Booster выключен", muted, false),
             Some(Mode::Waiting) => ("Ждёт запуска игры", accent, false),
@@ -1462,13 +1473,13 @@ impl App {
         design::hero(
             ui,
             |ui| {
-                design::title(ui, "Game Boost", true);
+                design::title(ui, "Игровое ускорение", true);
                 ui.weak(if comparison_hold {
                     "Автоускорение временно приостановлено на время сравнения."
                 } else if automatic {
                     "FrameCore сам включает ускорение при запуске распознанной игры."
                 } else {
-                    "Включи один раз. FrameCore будет ждать запуска игры."
+                    "Включи один раз. FrameCore будет работать в трее и ждать запуска игры."
                 });
                 ui.add_space(14.0);
                 let enabled = mode.is_some_and(|mode| mode != Mode::Unavailable);
@@ -1478,10 +1489,18 @@ impl App {
                     "Вернуть обычный режим"
                 } else if automatic {
                     "Выключить автоускорение"
-                } else {
+                } else if recommended {
                     "Включить автоускорение"
+                } else {
+                    "Включить игровой режим FrameCore"
                 };
-                if design::power(ui, label, enabled && self.started.is_none(), automatic).clicked()
+                if design::power(
+                    ui,
+                    label,
+                    enabled && self.started.is_none() && !(running && !automatic && !recommended),
+                    automatic,
+                )
+                .clicked()
                 {
                     if restore {
                         let _ = self.booster.input.send(Command::Stop);
@@ -1490,14 +1509,22 @@ impl App {
                     } else {
                         if !automatic
                             && self.tray.is_ok()
-                            && matches!(&startup, Ok(background::Startup::Disabled))
+                            && matches!(
+                                &startup,
+                                Ok(background::Startup::Disabled | background::Startup::OtherCopy)
+                            )
                         {
                             self.startup_error = background::change_startup(true)
                                 .err()
                                 .map(|error| error.to_string());
                             ui.ctx().request_repaint();
                         }
-                        let _ = self.booster.input.send(Command::SetAutomatic(!automatic));
+                        let command = if !automatic && !recommended {
+                            Command::EnableRecommended
+                        } else {
+                            Command::SetAutomatic(!automatic)
+                        };
+                        let _ = self.booster.input.send(command);
                     }
                 }
                 if !automatic
@@ -1506,17 +1533,30 @@ impl App {
                 {
                     ui.weak("FrameCore также будет запускаться в трее вместе с Windows.");
                 }
-                if !automatic
-                    && self.boost_status.as_ref().is_some_and(|status| {
-                        status.background.as_ref().is_ok_and(|background| {
-                            background.sync_profile.is_none() && background.sync_apps.is_empty()
-                        })
-                    })
-                {
-                    ui.weak("При первом включении Booster ограничит OneDrive, Dropbox и Google Drive в фоне игры. Синхронизация может идти медленнее.");
+                if !recommended && !comparison_hold && !restore {
+                    ui.weak("Готовый профиль ограничивает OneDrive, Dropbox и Google Drive во время игры и разрешает очистку кэша при нехватке RAM. Браузер остаётся открыт.");
+                    if automatic
+                        && ui
+                            .add_enabled(
+                                !running && self.started.is_none(),
+                                egui::Button::new("Применить готовый профиль"),
+                            )
+                            .clicked()
+                    {
+                        let _ = self.booster.input.send(Command::EnableRecommended);
+                    }
                 }
                 if matches!(&startup, Ok(background::Startup::OtherCopy)) {
-                    ui.weak("При входе в Windows запускается другая копия FrameCore. Путь можно сменить в настройках ниже.");
+                    ui.weak("В автозапуске указана другая копия FrameCore.");
+                    if automatic
+                        && self.tray.is_ok()
+                        && ui.button("Запускать эту копию с Windows").clicked()
+                    {
+                        self.startup_error = background::change_startup(true)
+                            .err()
+                            .map(|error| error.to_string());
+                        ui.ctx().request_repaint();
+                    }
                 }
                 if let Some(error) = &self.startup_error {
                     ui.colored_label(
@@ -1579,8 +1619,10 @@ impl App {
                             ));
                         }
                     }
-                    if status.memory_result.as_ref().is_some_and(Result::is_ok) && status.running {
-                        ui.label("Очистка кэша выполнена");
+                    if status.running
+                        && let Some(Ok(trim)) = &status.memory_result
+                    {
+                        show_standby_result(ui, trim);
                     }
                     if status.running
                         && let Ok(apps) = &status.closing
@@ -1593,10 +1635,13 @@ impl App {
                     }
                     if !active && !restore && automatic && !running {
                         ui.weak(if recognized {
-                            "Игра найдена. Проверь действия Booster в дополнительных настройках."
+                            "Игра найдена. Подходящих действий для этого сеанса пока нет."
                         } else {
                             "Ждём запуска распознанной игры."
                         });
+                    }
+                    if status.auto_trim && !status.can_trim {
+                        ui.weak("Для очистки кэша RAM нужны права администратора. Остальные меры работают с обычными правами, если Windows разрешает доступ.");
                     }
                     if !running && let Some(report) = &status.last_session {
                         ui.collapsing(
@@ -1680,6 +1725,7 @@ impl App {
         }
         ui.add_space(18.0);
 
+        self.resource_actions(ui);
         design::row(
             ui,
             "Дополнительные настройки",
@@ -1738,11 +1784,10 @@ impl App {
             },
         );
         self.background_apps(ui);
-        self.resource_actions(ui);
         design::row(
             ui,
             "Очистка RAM при нехватке памяти",
-            "Эксперимент",
+            "Только при нехватке RAM",
             false,
             |ui| {
                 let Some(status) = &self.boost_status else {
@@ -1761,13 +1806,13 @@ impl App {
                 {
                     let _ = self.booster.input.send(Command::AutoTrim(enabled));
                 }
-                ui.weak("По сигналу Windows и только когда распознанная игра на переднем плане. Одна попытка за сеанс, интервал между попытками не менее 5 минут. FrameCore должен быть запущен от имени администратора.");
+                ui.weak("По сигналу Windows, пока игра на переднем плане. Не чаще одного раза за сеанс и только с правами администратора.");
                 match &status.memory_result {
                     Some(Ok(trim)) => show_standby_result(ui, trim),
                     Some(Err(error)) => {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
-                    None if enabled => {
+                    None if enabled && status.can_trim => {
                         ui.weak("Очистка ещё не выполнялась в этом сеансе.");
                     }
                     None => {}
@@ -1780,18 +1825,19 @@ impl App {
         use boost_session::Command;
         design::row(
             ui,
-            "Закрытие приложений и остановка служб",
+            "Что закрывать на время игры",
             "",
             false,
             |ui| {
-                let Some(status) = &self.boost_status else {
+                let Some(status) = self.boost_status.clone() else {
                     return;
                 };
                 let editable = !status.running && self.started.is_none() && !self.inventory_pending;
-                ui.label("Закрывать выбранные приложения штатно при запуске распознанной игры");
-                ui.weak("Windows закрывает только приложения, которые поддерживают штатный повторный запуск. После игры FrameCore запрашивает их повторное открытие. Добавляйте приложения, которые готовы закрыть, и сохраняйте незавершённую работу заранее.");
+                ui.label("Выбранные приложения Windows попробует открыть снова после игры.");
+                ui.weak("Браузеры и игровые лаунчеры защищены. Перед добавлением других программ сохрани открытые документы.");
                 match &status.closing {
                     Ok(apps) => {
+                        ui.add_enabled_ui(editable, |ui| self.window_picker(ui, true));
                         ui.add_enabled(
                             editable,
                             TextEdit::singleline(&mut self.closing_exe)
@@ -1801,7 +1847,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 editable && !self.closing_exe.trim().is_empty(),
-                                egui::Button::new("Разрешить закрытие этого приложения"),
+                                egui::Button::new("Закрывать это приложение во время игры"),
                             )
                             .clicked()
                         {
@@ -2104,7 +2150,7 @@ impl App {
                 ui.weak("Добавьте файл .exe самой игры, чтобы FrameCore узнавал её при запуске. Чтобы найти файл, откройте «Подробности» в Диспетчере задач, нажмите правой кнопкой на процессе игры и выберите «Открыть расположение файла».");
                 let can_edit = !self.inventory_pending && self.started.is_none();
                 ui.add_enabled_ui(can_edit, |ui| {
-                    self.window_picker(ui);
+                    self.window_picker(ui, false);
                     ui.label("Путь к файлу игры (.exe)");
                     ui.add(TextEdit::singleline(&mut self.manual_executable)
                         .desired_width(f32::INFINITY)
@@ -2668,7 +2714,7 @@ impl eframe::App for App {
             ui.spacing_mut().item_spacing.x = 6.0;
             let tab_width = (ui.available_width() - 12.0) / 3.0;
             for (page, title) in [
-                (Page::Booster, "Game Boost"),
+                (Page::Booster, "Ускорение"),
                 (Page::Games, "Игры и FPS"),
                 (Page::System, "Система"),
             ] {
@@ -2809,7 +2855,7 @@ fn show_comparison(
 }
 
 fn show_standby_result(ui: &mut Ui, trim: &memory_check::StandbyTrim) {
-    ui.label("Очистка низкоприоритетного standby-кэша выполнена.");
+    ui.label("Резервный кэш RAM очищен.");
     if let (Some(before), Some(after)) = (trim.available_before_bytes, trim.available_after_bytes) {
         ui.weak(format!(
             "Доступно RAM до и после: {} → {} МиБ.",

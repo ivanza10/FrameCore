@@ -41,8 +41,10 @@ impl Mode {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Status {
     pub automatic: bool,
+    pub recommended: bool,
     pub keep_power_plan: bool,
     pub auto_trim: bool,
+    pub can_trim: bool,
     pub memory_result: Option<Result<StandbyTrim, String>>,
     pub running: bool,
     pub power_active: bool,
@@ -83,6 +85,7 @@ pub enum Command {
     PauseWindowsSearch(bool),
     PrepareComparison(bool),
     EndComparison,
+    EnableRecommended,
     SetAutomatic(bool),
     KeepPowerPlan(bool),
     AutoTrim(bool),
@@ -135,10 +138,12 @@ struct Session {
     games: Vec<watch::Session>,
     detection_lost_at: Option<Instant>,
     preference: io::Result<PathBuf>,
+    recommended: bool,
     power_preference: io::Result<PathBuf>,
     keep_power_plan: bool,
     power_setting_error: Option<String>,
     auto_trim: bool,
+    can_trim: bool,
     memory_result: Option<Result<StandbyTrim, String>>,
     last_trim: Option<Instant>,
     setting_error: Option<String>,
@@ -165,6 +170,9 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
         .and_then(|path| read_preference(path));
     let memory_setting =
         data_dir().and_then(|dir| read_preference(&dir.join("booster-auto-trim.json")));
+    let recommended = data_dir()
+        .and_then(|dir| read_preference(&dir.join("booster-recommended.json")))
+        .unwrap_or(false);
     let mut session = Session {
         device: Booster::open().map_err(|err| err.to_string()),
         active: None,
@@ -176,10 +184,12 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
         games: Vec::new(),
         detection_lost_at: None,
         preference,
+        recommended,
         power_preference,
         keep_power_plan: power_setting.as_ref().copied().unwrap_or(true),
         power_setting_error: power_setting.err().map(|error| error.to_string()),
         auto_trim: memory_setting.as_ref().copied().unwrap_or(false),
+        can_trim: memory_check::can_trim_standby(),
         memory_result: memory_setting.err().map(|error| Err(error.to_string())),
         last_trim: None,
         setting_error: setting.err().map(|err| err.to_string()),
@@ -254,6 +264,7 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
                 }
             }
             Ok(Command::SetAutomatic(enabled)) => session.set_automatic(enabled),
+            Ok(Command::EnableRecommended) => session.enable_recommended(),
             Ok(Command::KeepPowerPlan(keep)) => session.set_keep_power_plan(keep),
             Ok(Command::AutoTrim(enabled)) => session.set_auto_trim(enabled),
             Ok(Command::StartManual) => session.start_manual(),
@@ -334,8 +345,10 @@ impl Session {
         };
         Status {
             automatic: self.automatic,
+            recommended: self.recommended,
             keep_power_plan: self.keep_power_plan,
             auto_trim: self.auto_trim,
+            can_trim: self.can_trim,
             memory_result: self.memory_result.clone(),
             running: self.active.is_some(),
             power_active: self.power_active,
@@ -359,13 +372,16 @@ impl Session {
         }
     }
 
+    fn save_auto_trim(&mut self, enabled: bool) -> io::Result<()> {
+        store_preference(&data_dir()?.join("booster-auto-trim.json"), enabled)?;
+        self.auto_trim = enabled;
+        self.memory_result = None;
+        Ok(())
+    }
+
     fn set_auto_trim(&mut self, enabled: bool) {
-        match data_dir()
-            .and_then(|dir| store_preference(&dir.join("booster-auto-trim.json"), enabled))
-        {
+        match self.save_auto_trim(enabled) {
             Ok(()) => {
-                self.auto_trim = enabled;
-                self.memory_result = None;
                 if self.active.is_some() && !self.has_actions() {
                     self.stop();
                 } else {
@@ -381,7 +397,7 @@ impl Session {
 
     fn has_actions(&self) -> bool {
         self.power_active
-            || self.auto_trim
+            || (self.auto_trim && self.can_trim)
             || self
                 .closing
                 .as_ref()
@@ -431,6 +447,35 @@ impl Session {
                 self.reconcile();
             }
             Err(err) => self.setting_error = Some(err.to_string()),
+        }
+    }
+
+    fn enable_recommended(&mut self) {
+        if self.active.is_some() || self.comparison_hold {
+            return;
+        }
+        let result = (|| {
+            let priority = self
+                .priority
+                .as_mut()
+                .map_err(|error| io::Error::other(error.clone()))?;
+            priority.set_sync_profile(true);
+            if let Some(error) = priority.status().error {
+                return Err(io::Error::other(error));
+            }
+            priority.set_memory_priority(true);
+            if let Some(error) = priority.status().error {
+                return Err(io::Error::other(error));
+            }
+            self.save_auto_trim(true)?;
+            store_preference(&data_dir()?.join("booster-recommended.json"), true)
+        })();
+        match result {
+            Ok(()) => {
+                self.recommended = true;
+                self.set_automatic(true);
+            }
+            Err(error) => self.setting_error = Some(error.to_string()),
         }
     }
 
@@ -706,6 +751,7 @@ impl Session {
 
     fn check_memory_pressure(&mut self) {
         if !self.auto_trim
+            || !self.can_trim
             || self.memory_result.is_some()
             || self.detection_lost_at.is_some()
             || self.games.is_empty()
