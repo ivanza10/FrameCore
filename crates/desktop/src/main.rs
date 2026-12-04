@@ -27,6 +27,10 @@ mod power_trial;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+mod update;
+#[cfg(any(windows, test))]
+mod update_version;
+#[cfg(windows)]
 mod watch;
 
 #[cfg(windows)]

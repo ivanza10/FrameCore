@@ -1,6 +1,6 @@
 use crate::{
     background, boost_session, booster, capture, catalog, design, hardware, memory_check, tray,
-    watch,
+    update, watch,
 };
 use eframe::egui::{
     self, ComboBox, Context, Frame, Label, RichText, ScrollArea, Stroke, TextEdit, Ui,
@@ -84,10 +84,20 @@ pub fn run() -> eframe::Result {
     scan_inventory(watch_targets.clone(), move |event| {
         notify(event);
     });
+    let notify = make_notifier();
+    thread::spawn(move || {
+        let status = match update::check() {
+            Ok(Some(release)) => update::Status::Available(release),
+            Ok(None) => update::Status::Current,
+            Err(error) => update::Status::Error(error),
+        };
+        notify(Event::Update(status));
+    });
 
     let mut latest_inventory = None;
     let mut latest_sessions = None;
     let mut latest_boost = None;
+    let mut latest_update = None;
     if hidden_start && tray.is_ok() {
         // Keep only the newest state while no GUI exists. The watcher runs in this mode too.
         loop {
@@ -96,15 +106,21 @@ pub fn run() -> eframe::Result {
                 Ok(event @ Event::Inventory(..)) => latest_inventory = Some(event),
                 Ok(event @ Event::Sessions(..)) => latest_sessions = Some(event),
                 Ok(event @ Event::BoostStatus(..)) => latest_boost = Some(event),
+                Ok(event @ Event::Update(..)) => latest_update = Some(event),
                 Ok(Event::Tray(tray::Action::Exit)) | Err(_) => return Ok(()),
                 Ok(_) => {}
             }
         }
     }
-    let startup_events = [latest_inventory, latest_sessions, latest_boost]
-        .into_iter()
-        .flatten()
-        .collect();
+    let startup_events = [
+        latest_inventory,
+        latest_sessions,
+        latest_boost,
+        latest_update,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let background = Background {
         startup_events,
         sender,
@@ -176,6 +192,7 @@ enum Event {
     Hardware(u64, Result<hardware::Hardware, String>),
     Usage(u64, hardware::Usage),
     Benchmark(Result<capture::Benchmark, String>),
+    Update(update::Status),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -261,6 +278,8 @@ struct App {
     window_behavior: background::WindowBehavior,
     window_behavior_error: Option<String>,
     exit_requested: bool,
+    update_status: update::Status,
+    previous_update_failure: Option<String>,
     startup_error: Option<String>,
     exit_message: bool,
     sessions: Option<watch::State>,
@@ -328,6 +347,8 @@ impl App {
             window_behavior: window_behavior.unwrap_or_default(),
             window_behavior_error,
             exit_requested: false,
+            update_status: update::Status::Checking,
+            previous_update_failure: update::previous_failure(),
             startup_error,
             exit_message: false,
             sessions: None,
@@ -446,6 +467,10 @@ impl App {
     }
 
     fn start(&mut self, ctx: &Context) {
+        if matches!(self.update_status, update::Status::Downloading) {
+            self.error = Some("Дождитесь загрузки обновления перед замером.".into());
+            return;
+        }
         if self.memory_pending {
             self.error = Some("Дождитесь завершения операции с памятью.".into());
             return;
@@ -1299,6 +1324,88 @@ impl App {
         }
     }
 
+    fn can_install_update(&self) -> bool {
+        self.started.is_none()
+            && !self.memory_pending
+            && matches!(&self.sessions, Some((_, Ok(games))) if games.is_empty())
+            && self.boost_status.as_ref().is_some_and(|status| {
+                !status.mode.active() && status.mode != boost_session::Mode::RestoreRequired
+            })
+    }
+
+    fn install_ready_update(&mut self, ctx: &Context) {
+        let current = std::mem::replace(&mut self.update_status, update::Status::Checking);
+        match current {
+            update::Status::Ready(package) => match package.install() {
+                Ok(()) => {
+                    self.exit_requested = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                Err(error) => self.update_status = update::Status::Error(error),
+            },
+            other => self.update_status = other,
+        }
+    }
+
+    fn updates(&mut self, ui: &mut Ui) {
+        let can_install = self.can_install_update();
+        if let Some(error) = &self.previous_update_failure {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Предыдущая установка прервалась: {error}"),
+            );
+        }
+        match &self.update_status {
+            update::Status::Checking => {
+                ui.weak("Проверяем обновления…");
+            }
+            update::Status::Current => {
+                ui.weak("Установлена актуальная версия.");
+            }
+            update::Status::Available(release) => {
+                ui.label(format!("Доступна версия {}", release.version));
+                if ui
+                    .add_enabled(can_install, design::primary("Обновить и перезапустить"))
+                    .clicked()
+                {
+                    let release = release.clone();
+                    let (sender, ctx) = (self.sender.clone(), ui.ctx().clone());
+                    self.update_status = update::Status::Downloading;
+                    thread::spawn(move || {
+                        let status = match update::prepare(release) {
+                            Ok(package) => update::Status::Ready(package),
+                            Err(error) => update::Status::Error(error),
+                        };
+                        post(&sender, &ctx, Event::Update(status));
+                    });
+                }
+            }
+            update::Status::Downloading => {
+                ui.weak("Загружаем и проверяем пакет обновления…");
+            }
+            update::Status::Ready(package) => {
+                ui.label(format!("Версия {} готова к установке", package.version()));
+                if ui
+                    .add_enabled(can_install, design::primary("Установить и перезапустить"))
+                    .clicked()
+                {
+                    self.install_ready_update(ui.ctx());
+                }
+            }
+            update::Status::Error(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        }
+        if !can_install
+            && matches!(
+                self.update_status,
+                update::Status::Available(_) | update::Status::Ready(_)
+            )
+        {
+            ui.weak("Для установки завершите игровой сеанс, Booster и запись замера.");
+        }
+    }
+
     fn system(&mut self, ui: &mut Ui) {
         design::title(ui, "Система", false);
         if let Some(Ok(hw)) = &self.hardware {
@@ -1473,6 +1580,16 @@ impl App {
                 self.window_settings(ui);
             },
         );
+        design::row(
+            ui,
+            "Обновления",
+            env!("CARGO_PKG_VERSION"),
+            matches!(
+                self.update_status,
+                update::Status::Available(_) | update::Status::Ready(_)
+            ),
+            |ui| self.updates(ui),
+        );
         if !matches!(self.hardware, Some(Err(_))) {
             ui.ctx().request_repaint_after(hardware::SAMPLE_INTERVAL);
         }
@@ -1482,6 +1599,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let mut opening = false;
+        let mut update_prepared = false;
         while let Some(event) = self
             .startup_events
             .pop_front()
@@ -1568,6 +1686,10 @@ impl eframe::App for App {
                         self.usage = Some(usage);
                     }
                 }
+                Event::Update(status) => {
+                    update_prepared = matches!(status, update::Status::Ready(_));
+                    self.update_status = status;
+                }
                 Event::Benchmark(result) => {
                     self.started = None;
                     self.collect_diagnostics = false;
@@ -1577,6 +1699,9 @@ impl eframe::App for App {
                     }
                 }
             }
+        }
+        if update_prepared && !self.exit_requested && self.can_install_update() {
+            self.install_ready_update(ctx);
         }
         let (minimized, closing) = ctx.input(|i| {
             (
@@ -1649,6 +1774,15 @@ impl eframe::App for App {
                                 ui.label(
                                     "Чтобы выйти, остановите запись или дождитесь её завершения.",
                                 );
+                            }
+                            if self.page != Page::System
+                                && matches!(
+                                    self.update_status,
+                                    update::Status::Available(_) | update::Status::Ready(_)
+                                )
+                                && ui.link("Доступно обновление FrameCore").clicked()
+                            {
+                                self.page = Page::System;
                             }
                             match self.page {
                                 Page::Games => self.games(ui),
