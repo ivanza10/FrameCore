@@ -1,6 +1,9 @@
 use crate::{
     catalog,
-    priority_policy::{Browser, SyncApp, protected_name, reaches_shell, restore_priority},
+    priority_policy::{
+        Browser, EfficiencyTransition, SyncApp, efficiency_transition, protected_name,
+        reaches_shell, restore_priority,
+    },
     watch,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -9,6 +12,7 @@ use std::{
     env,
     fs::{self, File, OpenOptions},
     io,
+    mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
 };
@@ -17,9 +21,12 @@ use windows_sys::Win32::{
     System::{
         RemoteDesktop::ProcessIdToSessionId,
         Threading::{
-            BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, IsProcessCritical,
-            NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, SetPriorityClass, WaitForSingleObject,
+            BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, GetProcessInformation,
+            IsProcessCritical, NORMAL_PRIORITY_CLASS, OpenProcess,
+            PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, ProcessPowerThrottling, SetPriorityClass,
+            SetProcessInformation, WaitForSingleObject,
         },
     },
     UI::WindowsAndMessaging::{GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId},
@@ -30,15 +37,20 @@ struct Change {
     pid: u32,
     created: u64,
     path: PathBuf,
+    #[serde(default)]
+    restore_efficiency: bool,
 }
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Status {
     pub paths: Vec<PathBuf>,
     pub sync_apps: BTreeSet<SyncApp>,
+    pub sync_profile: Option<bool>,
     pub browsers: BTreeSet<Browser>,
     pub lowered: usize,
     pub lowered_paths: BTreeSet<PathBuf>,
+    pub efficiency: bool,
+    pub efficient_processes: usize,
     pub error: Option<String>,
 }
 
@@ -47,9 +59,12 @@ pub struct BackgroundPriority {
     dir: PathBuf,
     paths: Vec<PathBuf>,
     sync_apps: BTreeSet<SyncApp>,
+    sync_profile: Option<bool>,
     browsers: BTreeSet<Browser>,
     install_roots: Vec<PathBuf>,
     changes: Vec<Change>,
+    efficiency: bool,
+    efficient: BTreeSet<u32>,
     error: Option<String>,
     windows_dir: PathBuf,
     desktop_session: u32,
@@ -82,7 +97,10 @@ impl BackgroundPriority {
         let mut priority = Self {
             paths: Vec::new(),
             sync_apps: BTreeSet::new(),
+            sync_profile: None,
             browsers: BTreeSet::new(),
+            efficiency: false,
+            efficient: BTreeSet::new(),
             changes: load(&dir.join("background-priority-session.json"))?,
             install_roots: [
                 "LOCALAPPDATA",
@@ -103,12 +121,17 @@ impl BackgroundPriority {
         priority.restore_all();
         priority.paths = load(&priority.dir.join("background-apps.json"))?;
         priority.sync_apps = load(&priority.dir.join("background-sync-apps.json"))?;
+        priority.sync_profile = load(&priority.dir.join("background-sync-profile.json"))?;
         priority.browsers = load(&priority.dir.join("background-browsers.json"))?;
+        priority.efficiency = load(&priority.dir.join("background-efficiency.json"))?;
         Ok(priority)
     }
 
     pub fn has_rules(&self) -> bool {
-        !self.paths.is_empty() || !self.sync_apps.is_empty() || !self.browsers.is_empty()
+        self.sync_profile == Some(true)
+            || !self.paths.is_empty()
+            || !self.sync_apps.is_empty()
+            || !self.browsers.is_empty()
     }
 
     pub fn has_changes(&self) -> bool {
@@ -119,14 +142,43 @@ impl BackgroundPriority {
         Status {
             paths: self.paths.clone(),
             sync_apps: self.sync_apps.clone(),
+            sync_profile: self.sync_profile,
             browsers: self.browsers.clone(),
             lowered: self.changes.len(),
+            efficiency: self.efficiency,
+            efficient_processes: self.efficient.len(),
             lowered_paths: self
                 .changes
                 .iter()
                 .map(|change| change.path.clone())
                 .collect(),
             error: self.error.clone(),
+        }
+    }
+
+    pub fn set_sync_profile(&mut self, enabled: bool) {
+        match store(&self.dir, "background-sync-profile.json", &enabled) {
+            Ok(()) => {
+                self.sync_profile = Some(enabled);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub fn initialize_sync_profile(&mut self) {
+        if self.sync_profile.is_none() && self.sync_apps.is_empty() {
+            self.set_sync_profile(true);
+        }
+    }
+
+    pub fn set_efficiency(&mut self, enabled: bool) {
+        match store(&self.dir, "background-efficiency.json", &enabled) {
+            Ok(()) => {
+                self.efficiency = enabled;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
         }
     }
 
@@ -210,13 +262,17 @@ impl BackgroundPriority {
     fn allowed(&self, path: &Path) -> bool {
         self.paths.iter().any(|entry| entry == path)
             || self.browser_allowed(path)
-            || self.install_roots.iter().any(|root| {
-                path.strip_prefix(root).ok().is_some_and(|relative| {
-                    self.sync_apps
-                        .iter()
-                        .any(|app| app.matches_installation(relative))
-                })
+            || SyncApp::ALL.into_iter().any(|app| {
+                (self.sync_profile == Some(true) || self.sync_apps.contains(&app))
+                    && self.sync_installation(path, app)
             })
+    }
+
+    fn sync_installation(&self, path: &Path, app: SyncApp) -> bool {
+        self.install_roots.iter().any(|root| {
+            path.strip_prefix(root)
+                .is_ok_and(|relative| app.matches_installation(relative))
+        })
     }
 
     fn browser_allowed(&self, path: &Path) -> bool {
@@ -292,10 +348,10 @@ impl BackgroundPriority {
                 || focused.contains(&entry.pid)
                 || self.changes.iter().any(|change| change.pid == entry.pid)
                 || !(selected_browser
-                    || self
-                        .sync_apps
-                        .iter()
-                        .any(|app| entry.filename.eq_ignore_ascii_case(app.filename()))
+                    || SyncApp::ALL.into_iter().any(|app| {
+                        (self.sync_profile == Some(true) || self.sync_apps.contains(&app))
+                            && entry.filename.eq_ignore_ascii_case(app.filename())
+                    })
                     || self.paths.iter().any(|path| {
                         path.file_name()
                             .is_some_and(|name| name.eq_ignore_ascii_case(&entry.filename))
@@ -351,8 +407,21 @@ impl BackgroundPriority {
         {
             return Ok(());
         }
+        let use_efficiency = self.efficiency
+            || (self.sync_profile == Some(true)
+                && SyncApp::ALL
+                    .into_iter()
+                    .any(|app| self.sync_installation(&path, app)));
+        let restore_efficiency = use_efficiency
+            && !browser
+            && power_transition(handle).is_ok_and(|mode| mode == Some(EfficiencyTransition::Apply));
         let mut entries = self.changes.clone();
-        entries.push(Change { pid, created, path });
+        entries.push(Change {
+            pid,
+            created,
+            path,
+            restore_efficiency,
+        });
         self.commit_changes(entries)?;
         let result = (|| {
             let foreground = window_pid(unsafe { GetForegroundWindow() });
@@ -380,7 +449,17 @@ impl BackgroundPriority {
                 .collect();
             self.commit_changes(entries)?;
         }
-        result.map(|_| ())
+        if result?
+            && restore_efficiency
+            && window_pid(unsafe { GetForegroundWindow() }) != pid
+            && power_transition(handle)? == Some(EfficiencyTransition::Apply)
+        {
+            set_efficiency(handle, PROCESS_POWER_THROTTLING_EXECUTION_SPEED)?;
+            if power_transition(handle)? == Some(EfficiencyTransition::Restore) {
+                self.efficient.insert(pid);
+            }
+        }
+        Ok(())
     }
 
     pub fn restore_all(&mut self) {
@@ -398,7 +477,7 @@ impl BackgroundPriority {
                 remaining.push(change.clone());
             } else if let Err(error) = restore(change, &mut buffer) {
                 self.error = Some(format!(
-                    "Не восстановлен приоритет {}: {error}",
+                    "Не восстановлен фоновый режим {}: {error}",
                     change.path.display()
                 ));
                 remaining.push(change.clone());
@@ -413,6 +492,8 @@ impl BackgroundPriority {
 
     fn commit_changes(&mut self, changes: Vec<Change>) -> io::Result<()> {
         store(&self.dir, "background-priority-session.json", &changes)?;
+        self.efficient
+            .retain(|pid| changes.iter().any(|change| change.pid == *pid));
         self.changes = changes;
         Ok(())
     }
@@ -462,22 +543,87 @@ fn restore(change: &Change, buffer: &mut [u16]) -> io::Result<()> {
         return Ok(());
     }
     let (path, created) = watch::identity_from_handle(handle, buffer)?;
-    if path != change.path
-        || created != change.created
-        || priority(handle)? != BELOW_NORMAL_PRIORITY_CLASS
-    {
+    if path != change.path || created != change.created {
         return Ok(());
+    }
+    let eco = if change.restore_efficiency {
+        power_transition(handle)
+    } else {
+        Ok(None)
+    };
+    if !eco
+        .as_ref()
+        .is_ok_and(|mode| *mode == Some(EfficiencyTransition::Restore))
+        && priority(handle)? != BELOW_NORMAL_PRIORITY_CLASS
+    {
+        return eco.map(|_| ());
     }
     let writable = open(change.pid, PROCESS_SET_INFORMATION)?;
     let handle = writable.as_raw_handle();
     if watch::identity_from_handle(handle, buffer)? != (path, created) {
         return Ok(());
     }
-    if let Some(original) = restore_priority(
-        priority(handle)?,
-        BELOW_NORMAL_PRIORITY_CLASS,
-        NORMAL_PRIORITY_CLASS,
-    ) && unsafe { SetPriorityClass(handle, original) } == 0
+    let restore_cpu = || {
+        if let Some(original) = restore_priority(
+            priority(handle)?,
+            BELOW_NORMAL_PRIORITY_CLASS,
+            NORMAL_PRIORITY_CLASS,
+        ) && unsafe { SetPriorityClass(handle, original) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    let cpu = restore_cpu();
+    let eco = if change.restore_efficiency
+        && power_transition(handle)? == Some(EfficiencyTransition::Restore)
+    {
+        set_efficiency(handle, 0)
+    } else {
+        Ok(())
+    };
+    cpu.and(eco)
+}
+
+fn power_transition(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> io::Result<Option<EfficiencyTransition>> {
+    let mut mode = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ..Default::default()
+    };
+    if unsafe {
+        GetProcessInformation(
+            handle,
+            ProcessPowerThrottling,
+            (&mut mode as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(efficiency_transition(
+        mode.ControlMask,
+        mode.StateMask,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    ))
+}
+
+fn set_efficiency(handle: windows_sys::Win32::Foundation::HANDLE, mask: u32) -> io::Result<()> {
+    let mode = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: mask,
+        StateMask: mask,
+    };
+    if unsafe {
+        SetProcessInformation(
+            handle,
+            ProcessPowerThrottling,
+            (&mode as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    } == 0
     {
         return Err(io::Error::last_os_error());
     }

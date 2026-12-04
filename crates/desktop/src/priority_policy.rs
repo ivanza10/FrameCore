@@ -181,6 +181,22 @@ pub fn restore_priority(current: u32, applied: u32, original: u32) -> Option<u32
     (current == applied).then_some(original)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EfficiencyTransition {
+    Apply,
+    Restore,
+}
+
+pub fn efficiency_transition(control: u32, state: u32, speed: u32) -> Option<EfficiencyTransition> {
+    match (control, state) {
+        (0, 0) => Some(EfficiencyTransition::Apply),
+        (control, state) if control == speed && state == speed => {
+            Some(EfficiencyTransition::Restore)
+        }
+        _ => None,
+    }
+}
+
 pub fn reaches_shell(
     mut parent: u32,
     mut child_time: u64,
@@ -206,6 +222,21 @@ pub fn reaches_shell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn efficiency_respects_explicit_and_concurrent_settings() {
+        assert_eq!(
+            efficiency_transition(0, 0, 1),
+            Some(EfficiencyTransition::Apply)
+        );
+        assert_eq!(
+            efficiency_transition(1, 1, 1),
+            Some(EfficiencyTransition::Restore)
+        );
+        for (control, state) in [(1, 0), (4, 4), (5, 5), (5, 1)] {
+            assert_eq!(efficiency_transition(control, state, 1), None);
+        }
+    }
 
     #[test]
     fn browser_rules_identify_installations_and_skip_other_copies() {

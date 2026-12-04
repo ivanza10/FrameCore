@@ -627,6 +627,14 @@ impl App {
             .requires_framecore()
             .then(|| comparison::FrameCoreActions {
                 power_active: status.power_active,
+                efficiency: status
+                    .background
+                    .as_ref()
+                    .is_ok_and(|background| background.efficiency),
+                sync_profile: status
+                    .background
+                    .as_ref()
+                    .is_ok_and(|background| background.sync_profile == Some(true)),
                 background_paths: status
                     .background
                     .as_ref()
@@ -1382,6 +1390,7 @@ impl App {
                     !rules.paths.is_empty()
                         || !rules.sync_apps.is_empty()
                         || !rules.browsers.is_empty()
+                        || rules.sync_profile == Some(true)
                 })
         });
         let restore = mode == Some(Mode::RestoreRequired);
@@ -1446,6 +1455,15 @@ impl App {
                 {
                     ui.weak("FrameCore также будет запускаться в трее вместе с Windows.");
                 }
+                if !automatic
+                    && self.boost_status.as_ref().is_some_and(|status| {
+                        status.background.as_ref().is_ok_and(|background| {
+                            background.sync_profile.is_none() && background.sync_apps.is_empty()
+                        })
+                    })
+                {
+                    ui.weak("При первом включении Booster ограничит OneDrive, Dropbox и Google Drive в фоне игры. Синхронизация может идти медленнее.");
+                }
                 if matches!(&startup, Ok(background::Startup::OtherCopy)) {
                     ui.weak("При входе в Windows запускается другая копия FrameCore. Путь можно сменить в настройках ниже.");
                 }
@@ -1499,6 +1517,12 @@ impl App {
                             "Снижен приоритет у {} фоновых процессов",
                             background.lowered
                         ));
+                        if background.efficient_processes != 0 {
+                            ui.label(format!(
+                                "Режим эффективности: {} фоновых процессов",
+                                background.efficient_processes
+                            ));
+                        }
                     }
                     if status.memory_result.as_ref().is_some_and(Result::is_ok) && status.running {
                         ui.label("Очистка кэша выполнена");
@@ -1642,32 +1666,66 @@ impl App {
                 format!("Понижено: {}", status.lowered)
             });
         design::row(ui, "Фоновые задачи", &hint, false, |ui| {
-            let Some(status) = self.boost_status.as_ref() else {
+            let Some(boost) = self.boost_status.as_ref() else {
                 return;
             };
-            let status = match &status.background {
+            let status = match &boost.background {
                 Ok(status) => status,
                 Err(error) => {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                     return;
                 }
             };
-            ui.label("Снижать приоритет фоновой синхронизации во время игры");
-            ui.weak("Отметьте нужные программы. FrameCore найдёт их в стандартных папках, когда работает Booster. Синхронизация может идти медленнее. При переключении на окно программы приоритет восстановится.");
-            ui.horizontal_wrapped(|ui| {
-                for app in SyncApp::ALL {
-                    let mut enabled = status.sync_apps.contains(&app);
-                    if ui
-                        .add_enabled(
-                            self.started.is_none(),
-                            egui::Checkbox::new(&mut enabled, app.label()),
-                        )
-                        .changed()
-                    {
-                        let _ = self.booster.input.send(Command::SetSyncApp(app, enabled));
-                    }
-                }
-            });
+            let mut sync_profile = status.sync_profile == Some(true);
+            if ui
+                .add_enabled(
+                    !boost.running && self.started.is_none(),
+                    egui::Checkbox::new(&mut sync_profile, "Готовый профиль фоновой синхронизации"),
+                )
+                .changed()
+            {
+                let _ = self
+                    .booster
+                    .input
+                    .send(Command::SetSyncProfile(sync_profile));
+            }
+            ui.weak("OneDrive, Dropbox и Google Drive получат сниженный приоритет и режим эффективности в фоне игры. При переключении на них FrameCore вернёт настройки.");
+            if status.sync_profile != Some(true) {
+                ui.collapsing(
+                    "Выбор отдельных программ синхронизации",
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for app in SyncApp::ALL {
+                                let mut enabled = status.sync_apps.contains(&app);
+                                if ui
+                                    .add_enabled(
+                                        self.started.is_none(),
+                                        egui::Checkbox::new(&mut enabled, app.label()),
+                                    )
+                                    .changed()
+                                {
+                                    let _ =
+                                        self.booster.input.send(Command::SetSyncApp(app, enabled));
+                                }
+                            }
+                        });
+                    },
+                );
+            }
+            let mut efficiency = status.efficiency;
+            if ui
+                .add_enabled(
+                    !boost.running && self.started.is_none(),
+                    egui::Checkbox::new(
+                        &mut efficiency,
+                        "Режим эффективности для фоновых программ",
+                    ),
+                )
+                .changed()
+            {
+                let _ = self.booster.input.send(Command::SetEfficiency(efficiency));
+            }
+            ui.weak("Помимо снижения приоритета Windows может выполнять разрешённые фоновые задачи экономнее. Браузеры используют только обычное снижение приоритета.");
             ui.separator();
             let configured = !status.browsers.is_empty();
             let mut browsers = configured;

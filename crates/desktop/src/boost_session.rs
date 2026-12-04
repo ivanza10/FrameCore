@@ -56,7 +56,9 @@ pub enum Command {
     AddBackground(String),
     RemoveBackground(PathBuf),
     SetSyncApp(SyncApp, bool),
+    SetSyncProfile(bool),
     SetBrowsers(bool),
+    SetEfficiency(bool),
     SetAutomatic(bool),
     KeepPowerPlan(bool),
     AutoTrim(bool),
@@ -174,8 +176,18 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
             Ok(Command::SetSyncApp(app, enabled)) => {
                 session.configure_priority(|priority| priority.set_sync_app(app, enabled))
             }
+            Ok(Command::SetSyncProfile(enabled)) => {
+                if session.active.is_none() {
+                    session.configure_priority(|priority| priority.set_sync_profile(enabled));
+                }
+            }
             Ok(Command::SetBrowsers(enabled)) => {
                 session.configure_priority(|priority| priority.set_browsers(enabled))
+            }
+            Ok(Command::SetEfficiency(enabled)) => {
+                if session.active.is_none() {
+                    session.configure_priority(|priority| priority.set_efficiency(enabled));
+                }
             }
             Ok(Command::SetAutomatic(enabled)) => session.set_automatic(enabled),
             Ok(Command::KeepPowerPlan(keep)) => session.set_keep_power_plan(keep),
@@ -297,6 +309,9 @@ impl Session {
         match result {
             Ok(()) => {
                 self.setting_error = None;
+                if enabled && let Ok(priority) = &mut self.priority {
+                    priority.initialize_sync_profile();
+                }
                 self.automatic = enabled;
                 self.suppressed = false;
                 self.reconcile();

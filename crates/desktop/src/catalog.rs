@@ -5,7 +5,7 @@ use std::{
     collections::BTreeSet,
     env,
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
 };
 use windows_sys::Win32::{
@@ -21,7 +21,11 @@ const BATTLESTATE_SOURCE: &str = "Battlestate Games";
 pub const MANUAL_SOURCE: &str = "Вручную";
 const FOLDER_SOURCE: &str = "Папка с играми";
 const STEAM_SOURCE: &str = "Steam";
+const GOG_SOURCE: &str = "GOG";
+const UBISOFT_SOURCE: &str = "Ubisoft Connect";
+const ROCKSTAR_SOURCE: &str = "Rockstar Games";
 const STEAM_REDISTRIBUTABLES: &str = "228980";
+const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Game {
@@ -35,9 +39,8 @@ impl Game {
     pub fn confirmed_executable(&self) -> Option<&Path> {
         // A launcher manifest can point at a bootstrapper instead of the game.
         match self.source.as_str() {
-            MANUAL_SOURCE | BATTLESTATE_SOURCE | FOLDER_SOURCE | STEAM_SOURCE => {
-                self.executable.as_deref()
-            }
+            MANUAL_SOURCE | BATTLESTATE_SOURCE | FOLDER_SOURCE | STEAM_SOURCE | GOG_SOURCE
+            | UBISOFT_SOURCE | ROCKSTAR_SOURCE => self.executable.as_deref(),
             _ => None,
         }
     }
@@ -155,6 +158,9 @@ pub fn discover() -> Inventory {
     games.extend(manual.iter().cloned());
     games.extend(steam());
     games.extend(epic());
+    games.extend(gog());
+    games.extend(ubisoft());
+    games.extend(rockstar());
     let folders = match read_list::<PathBuf>("game-folders.json") {
         Ok(folders) => folders,
         Err(err) => {
@@ -292,7 +298,8 @@ fn steam() -> Vec<Game> {
                 return None;
             };
             let directory = path.parent()?.join("common").join(leaf);
-            let executable = game_folders::known_steam_executable(app_id, &directory);
+            let executable = game_folders::known_steam_executable(app_id, &directory)
+                .or_else(|| game_folders::packaged_player(&directory));
             directory.is_dir().then_some(Game {
                 name,
                 directory,
@@ -341,13 +348,135 @@ fn epic() -> Vec<Game> {
         .collect()
 }
 
+fn registered_games(path: &str, read: impl Fn(&str, &RegKey) -> Option<Game>) -> Vec<Game> {
+    let mut matches = Vec::new();
+    for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        for view in [KEY_WOW64_32KEY, KEY_WOW64_64KEY] {
+            let flags = KEY_READ | view;
+            let Ok(entries) = RegKey::predef(hive).open_subkey_with_flags(path, flags) else {
+                continue;
+            };
+            for name in entries.enum_keys().filter_map(Result::ok) {
+                if let Ok(key) = entries.open_subkey_with_flags(&name, flags)
+                    && let Some(game) = read(&name, &key)
+                {
+                    matches.push(game);
+                }
+            }
+        }
+    }
+    matches
+}
+
+fn installed_directory(key: &RegKey, value: &str) -> Option<PathBuf> {
+    let value: String = key.get_value(value).ok()?;
+    let directory = Path::new(value.trim().trim_matches('"'));
+    if !local_drive_path(directory) {
+        return None;
+    }
+    let directory = directory.canonicalize().ok()?;
+    let windows = PathBuf::from(env::var_os("SystemRoot")?)
+        .canonicalize()
+        .ok()?;
+    (local_drive_path(&directory)
+        && directory.parent().is_some()
+        && directory.is_dir()
+        && !directory.starts_with(windows))
+    .then_some(directory)
+}
+
+fn local_drive_path(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Prefix(prefix)), Some(Component::RootDir))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+    )
+}
+
+fn gog() -> Vec<Game> {
+    // Also supports GOG offline installers with no Galaxy service.
+    registered_games(UNINSTALL, |name, key| {
+        let id = name.strip_suffix("_is1")?;
+        if id.is_empty()
+            || !id.bytes().all(|byte| byte.is_ascii_digit())
+            || !key
+                .get_value::<String, _>("Publisher")
+                .ok()?
+                .eq_ignore_ascii_case("GOG.com")
+        {
+            return None;
+        }
+        let directory = installed_directory(key, "InstallLocation")?;
+        let manifest = directory.join(format!("goggame-{id}.info"));
+        let mut json = String::new();
+        File::open(manifest)
+            .ok()?
+            .take(1024 * 1024)
+            .read_to_string(&mut json)
+            .ok()?;
+        let executable = game_folders::gog_player(&directory, &json)?;
+        let name = key.get_value("DisplayName").ok()?;
+        Some(Game {
+            name,
+            source: GOG_SOURCE.into(),
+            directory,
+            executable: Some(executable),
+        })
+    })
+}
+
+fn ubisoft() -> Vec<Game> {
+    registered_games(r"SOFTWARE\Ubisoft\Launcher\Installs", |id, key| {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let directory = installed_directory(key, "InstallDir")?;
+        let name = directory.file_name()?.to_string_lossy().into_owned();
+        let known = match name.to_ascii_lowercase().as_str() {
+            "tom clancy's rainbow six siege" | "rainbow six siege" => Some("RainbowSix.exe"),
+            "far cry 6" => Some("bin/FarCry6.exe"),
+            "assassin's creed valhalla" | "assassins creed valhalla" => Some("ACValhalla.exe"),
+            _ => None,
+        };
+        let executable = known
+            .and_then(|name| game_folders::player_in_install(&directory, &directory.join(name)))
+            .or_else(|| game_folders::packaged_player(&directory));
+        Some(Game {
+            name,
+            source: UBISOFT_SOURCE.into(),
+            directory,
+            executable,
+        })
+    })
+}
+
+fn rockstar() -> Vec<Game> {
+    registered_games(r"SOFTWARE\Rockstar Games", |name, key| {
+        let relative = match name.to_ascii_lowercase().as_str() {
+            "grand theft auto v" => "GTA5.exe",
+            "grand theft auto v enhanced" | "gta v enhanced" => "GTA5_Enhanced.exe",
+            "grand theft auto iv" => "GTAIV.exe",
+            "red dead redemption 2" => "RDR2.exe",
+            _ => return None,
+        };
+        let directory = installed_directory(key, "InstallFolder")?;
+        let executable = game_folders::player_in_install(&directory, &directory.join(relative));
+        Some(Game {
+            name: name.into(),
+            source: ROCKSTAR_SOURCE.into(),
+            directory,
+            executable,
+        })
+    })
+}
+
 fn battlestate() -> Vec<Game> {
     let mut directories = BTreeSet::new();
     for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
         for view in [KEY_WOW64_32KEY, KEY_WOW64_64KEY] {
             let reg = RegKey::predef(hive);
-            let uninstall = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
-            let Ok(entries) = reg.open_subkey_with_flags(uninstall, KEY_READ | view) else {
+            let Ok(entries) = reg.open_subkey_with_flags(UNINSTALL, KEY_READ | view) else {
                 continue;
             };
             for name in entries.enum_keys().filter_map(Result::ok) {

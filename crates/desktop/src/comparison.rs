@@ -84,6 +84,10 @@ pub struct FrameCoreActions {
     pub sync_apps: Vec<String>,
     #[serde(default)]
     pub browsers: Vec<String>,
+    #[serde(default)]
+    pub efficiency: bool,
+    #[serde(default)]
+    pub sync_profile: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -349,6 +353,8 @@ mod tests {
                         background_paths: Vec::new(),
                         sync_apps: Vec::new(),
                         browsers: Vec::new(),
+                        efficiency: false,
+                        sync_profile: false,
                     }),
                     lowered_at_start: 0,
                     trim_available_bytes: None,
@@ -375,6 +381,8 @@ mod tests {
                     background_paths: Vec::new(),
                     sync_apps: Vec::new(),
                     browsers: Vec::new(),
+                    efficiency: false,
+                    sync_profile: false,
                 })
                 .is_err()
         );

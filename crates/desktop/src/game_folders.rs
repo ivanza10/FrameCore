@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     ffi::OsStr,
     fs::{self, DirEntry},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 const MAX_DEPTH: usize = 4;
@@ -36,6 +36,117 @@ pub fn known_steam_executable(app_id: &str, directory: &Path) -> Option<PathBuf>
     };
     let executable = directory.join(relative);
     executable.is_file().then_some(executable)
+}
+
+pub fn packaged_player(root: &Path) -> Option<PathBuf> {
+    let unity = root.join("UnityPlayer.dll").is_file();
+    let mut candidates = Vec::new();
+    // Inspect only the install root and Unreal's exact project player path.
+    for (index, entry) in fs::read_dir(root).ok()?.enumerate() {
+        if index == 512 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let kind = entry.file_type().ok()?;
+        let path = entry.path();
+        if kind.is_file() && unity && is_game_executable(&path, true) {
+            candidates.push(path);
+        } else if kind.is_dir() && !is_link(&entry) {
+            let mut exe = entry.file_name();
+            exe.push("-Win64-Shipping.exe");
+            let player = path.join("Binaries/Win64").join(exe);
+            if player.is_file() && is_game_executable(&player, false) {
+                candidates.push(player);
+            }
+        }
+    }
+    let [candidate] = candidates.as_slice() else {
+        return None;
+    };
+    player_in_install(root, candidate)
+}
+
+pub fn player_in_install(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let path = path.canonicalize().ok()?;
+    let name = path.file_stem()?.to_str()?.to_ascii_lowercase();
+    let launcher = [
+        "unins",
+        "uninstall",
+        "setup",
+        "crashreport",
+        "unitycrash",
+        "launcher",
+        "easyanticheat",
+        "playgtav",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix));
+    (!launcher
+        && path.starts_with(root)
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        && path.is_file())
+    .then_some(path)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GogInfo {
+    #[serde(default)]
+    play_tasks: Vec<GogPlayTask>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GogPlayTask {
+    #[serde(default)]
+    is_primary: bool,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    working_dir: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
+pub fn gog_player(root: &Path, info: &str) -> Option<PathBuf> {
+    let info: GogInfo = serde_json::from_str(info.trim_start_matches('\u{feff}')).ok()?;
+    let mut candidates = info
+        .play_tasks
+        .into_iter()
+        .filter_map(|task| {
+            if !task.is_primary || !task.kind.eq_ignore_ascii_case("FileTask") {
+                return None;
+            }
+            let relative = task.path.replace('\\', "/");
+            let relative = Path::new(&relative);
+            if !relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+            {
+                return None;
+            }
+            player_in_install(root, &root.join(relative)).or_else(|| {
+                let folder = task.working_dir.replace('\\', "/");
+                let folder = Path::new(&folder);
+                if !folder
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                {
+                    return None;
+                }
+                player_in_install(root, &root.join(folder).join(relative))
+            })
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_unstable();
+    candidates.dedup();
+    let [candidate] = candidates.as_slice() else {
+        return None;
+    };
+    Some(candidate.clone())
 }
 
 pub fn find_executables(root: &Path) -> Vec<PathBuf> {
@@ -207,7 +318,34 @@ mod tests {
         File::create(install.join("Example.exe"))?;
         File::create(player.with_file_name("Another-Win64-Shipping.exe"))?;
         File::create(player.with_file_name("CrashReportClient.exe"))?;
-        assert_eq!(find_executables(&install), [player]);
+        assert_eq!(find_executables(&install), std::slice::from_ref(&player));
+        assert_eq!(packaged_player(&install), Some(player.canonicalize()?));
+        Ok(())
+    }
+
+    #[test]
+    fn gog_uses_only_unambiguous_primary_executables_inside_the_installation() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let install = root.path().join("Game");
+        fs::create_dir_all(install.join("bin"))?;
+        let game = install.join("bin/game.exe");
+        File::create(&game)?;
+        File::create(install.join("other.exe"))?;
+        File::create(install.join("setup.exe"))?;
+        File::create(root.path().join("external.exe"))?;
+        let manifest = r#"{"playTasks":[
+            {"isPrimary":true,"type":"FileTask","path":"bin\\game.exe"},
+            {"isPrimary":true,"type":"FileTask","path":"../external.exe"},
+            {"isPrimary":true,"type":"FileTask","path":"setup.exe"},
+            {"isPrimary":true,"type":"URLTask","path":"other.exe"},
+            {"isPrimary":false,"type":"FileTask","path":"other.exe"}
+        ]}"#;
+        assert_eq!(gog_player(&install, manifest), Some(game.canonicalize()?));
+        assert_eq!(
+            gog_player(&install, &manifest.replace("false", "true")),
+            None
+        );
+        assert_eq!(gog_player(&install, "{}"), None);
         Ok(())
     }
 }

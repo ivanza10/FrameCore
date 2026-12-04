@@ -26,3 +26,5 @@ Razer Cortex и LeanFPS указаны как режимы сравнитель�
 Chrome, Яндекс Браузер, Edge, Firefox и Brave упомянуты в правилах фонового приоритета. Компоненты браузеров в поставку не входят. В эксперименте с памятью используется отдельное обращение к системному API Windows. Исходники LeanFPS, Mem Reduct и MemClean не перенесены.
 
 В 0.6.14 перестроены панели запуска Booster и замеров. Версия PresentMon и состав сторонних компонентов сохранены.
+
+В 0.6.15 используются системные API Windows для EcoQoS. Форматы локальных данных установок сопоставлены с PlayniteExtensions и LeanFPS. Исходники этих проектов не включались. [Windows EcoQoS](https://learn.microsoft.com/en-us/windows/win32/procthread/quality-of-service) · [PlayniteExtensions](https://github.com/JosefNemec/PlayniteExtensions) · [LeanFPS](https://github.com/Jamailar/leanfps)
