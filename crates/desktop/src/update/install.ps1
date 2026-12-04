@@ -7,7 +7,6 @@ $backup = Join-Path $pending 'previous.exe'
 $dependency = $env:FRAMECORE_UPDATE_PRESENTMON
 $failure = $env:FRAMECORE_UPDATE_FAILURE
 $exited = $false
-$replaced = $false
 $preserveBackup = $false
 try {
     $old = Get-Process -Id ([int]$env:FRAMECORE_UPDATE_PID) -ErrorAction SilentlyContinue
@@ -31,23 +30,28 @@ try {
     }
 
     [IO.File]::Replace($new, $target, $backup)
-    $replaced = $true
     Remove-Item -LiteralPath $failure -ErrorAction SilentlyContinue
     $restarted = Start-Process -FilePath $target -WorkingDirectory $directory -PassThru
     if ($restarted.WaitForExit(1500)) {
         throw 'Updated FrameCore failed during launch'
     }
 } catch {
-    $details = $_.Exception.GetType().Name
+    $details = $_.Exception.Message
     try {
-        if ($replaced -and [IO.File]::Exists($backup)) {
-            [IO.File]::Replace($backup, $target, (Join-Path $pending 'failed.exe'))
+        if ([IO.File]::Exists($backup)) {
+            if ([IO.File]::Exists($target)) {
+                [IO.File]::Replace($backup, $target, (Join-Path $pending 'failed.exe'))
+            } else {
+                [IO.File]::Move($backup, $target)
+            }
+        } elseif (-not [IO.File]::Exists($target)) {
+            throw 'The original executable needs manual recovery'
         }
     } catch {
         $preserveBackup = $true
-        $details += '; backup: ' + $backup
+        $details += '; recovery directory: ' + $pending
     }
-    [IO.File]::WriteAllText($failure, $details)
+    Set-Content -LiteralPath $failure -Value $details -Encoding UTF8 -ErrorAction SilentlyContinue
     if ($exited -and -not $preserveBackup) {
         Start-Process -FilePath $target -WorkingDirectory $directory -ErrorAction SilentlyContinue
     }
