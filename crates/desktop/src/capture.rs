@@ -1,4 +1,4 @@
-use crate::{catalog::data_dir, diagnostics, watch};
+use crate::{catalog::data_dir, diagnostics, memory_check, watch};
 use framecore_metrics::{Capture, read_capture};
 use std::{
     env, fs,
@@ -21,6 +21,7 @@ pub struct Benchmark {
     pub capture: Capture,
     pub diagnostics: Option<Result<PathBuf, String>>,
     pub median_available_memory: Option<u64>,
+    pub standby_trim: Option<Result<memory_check::StandbyTrim, String>>,
     pub cancelled: bool,
 }
 
@@ -47,6 +48,7 @@ pub fn run(
     presentmon: PathBuf,
     seconds: u64,
     collect_diagnostics: bool,
+    trim_standby: bool,
     cancel: &AtomicBool,
 ) -> Result<Benchmark, String> {
     let presentmon = presentmon
@@ -93,6 +95,8 @@ pub fn run(
     let mut recorder = collect_diagnostics.then(|| diagnostics::Recorder::new(pid));
     let interval = Duration::from_secs(1);
     let mut next_sample = Instant::now() + interval;
+    let trim_at = Instant::now() + Duration::from_secs(5);
+    let mut standby_trim = None;
     let mut stop = None;
     let status = loop {
         match child.try_wait() {
@@ -139,6 +143,14 @@ pub fn run(
             }
             next_sample = Instant::now() + interval;
         }
+        if trim_standby
+            && stop.is_none()
+            && standby_trim.is_none()
+            && !cancel.load(Ordering::Relaxed)
+            && Instant::now() >= trim_at
+        {
+            standby_trim = Some(memory_check::trim_low_priority_standby());
+        }
         thread::sleep(Duration::from_millis(100));
     };
     let cancelled = stop.is_some();
@@ -164,7 +176,8 @@ pub fn run(
         .and_then(|sampler| sampler.as_ref().ok()?.median_available_memory());
     let diagnostics = recorder.map(|sampler| {
         let path = path.with_extension("system.json");
-        sampler.and_then(|sampler| {
+        sampler.and_then(|mut sampler| {
+            sampler.record_standby(standby_trim.clone());
             sampler
                 .save(&path)
                 .map(|()| path)
@@ -188,6 +201,7 @@ pub fn run(
         capture,
         diagnostics,
         median_available_memory,
+        standby_trim,
         cancelled,
     })
 }

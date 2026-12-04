@@ -1,6 +1,6 @@
 use crate::{
     catalog,
-    priority_policy::{SyncApp, protected_name, reaches_shell, restore_priority},
+    priority_policy::{Browser, SyncApp, protected_name, reaches_shell, restore_priority},
     watch,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -36,6 +36,7 @@ struct Change {
 pub struct Status {
     pub paths: Vec<PathBuf>,
     pub sync_apps: BTreeSet<SyncApp>,
+    pub browsers: BTreeSet<Browser>,
     pub lowered: usize,
     pub lowered_paths: BTreeSet<PathBuf>,
     pub error: Option<String>,
@@ -46,6 +47,7 @@ pub struct BackgroundPriority {
     dir: PathBuf,
     paths: Vec<PathBuf>,
     sync_apps: BTreeSet<SyncApp>,
+    browsers: BTreeSet<Browser>,
     install_roots: Vec<PathBuf>,
     changes: Vec<Change>,
     error: Option<String>,
@@ -80,6 +82,7 @@ impl BackgroundPriority {
         let mut priority = Self {
             paths: Vec::new(),
             sync_apps: BTreeSet::new(),
+            browsers: BTreeSet::new(),
             changes: load(&dir.join("background-priority-session.json"))?,
             install_roots: [
                 "LOCALAPPDATA",
@@ -100,11 +103,12 @@ impl BackgroundPriority {
         priority.restore_all();
         priority.paths = load(&priority.dir.join("background-apps.json"))?;
         priority.sync_apps = load(&priority.dir.join("background-sync-apps.json"))?;
+        priority.browsers = load(&priority.dir.join("background-browsers.json"))?;
         Ok(priority)
     }
 
     pub fn has_rules(&self) -> bool {
-        !self.paths.is_empty() || !self.sync_apps.is_empty()
+        !self.paths.is_empty() || !self.sync_apps.is_empty() || !self.browsers.is_empty()
     }
 
     pub fn has_changes(&self) -> bool {
@@ -115,6 +119,7 @@ impl BackgroundPriority {
         Status {
             paths: self.paths.clone(),
             sync_apps: self.sync_apps.clone(),
+            browsers: self.browsers.clone(),
             lowered: self.changes.len(),
             lowered_paths: self
                 .changes
@@ -176,6 +181,23 @@ impl BackgroundPriority {
         }
     }
 
+    pub fn set_browser(&mut self, app: Browser, enabled: bool) {
+        let mut browsers = self.browsers.clone();
+        if enabled {
+            browsers.insert(app);
+        } else {
+            browsers.remove(&app);
+        }
+        match store(&self.dir, "background-browsers.json", &browsers) {
+            Ok(()) => {
+                self.browsers = browsers;
+                self.error = None;
+                self.restore_revoked();
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
     fn restore_revoked(&mut self) {
         let paths: BTreeSet<_> = self
             .changes
@@ -188,6 +210,7 @@ impl BackgroundPriority {
 
     fn allowed(&self, path: &Path) -> bool {
         self.paths.iter().any(|entry| entry == path)
+            || self.browser_allowed(path)
             || self.install_roots.iter().any(|root| {
                 path.strip_prefix(root).ok().is_some_and(|relative| {
                     self.sync_apps
@@ -197,9 +220,18 @@ impl BackgroundPriority {
             })
     }
 
+    fn browser_allowed(&self, path: &Path) -> bool {
+        self.install_roots.iter().any(|root| {
+            path.strip_prefix(root).ok().is_some_and(|relative| {
+                self.browsers
+                    .iter()
+                    .any(|browser| browser.matches_installation(relative))
+            })
+        })
+    }
+
     fn protected(&self, path: &Path, games: &[PathBuf]) -> bool {
-        path.starts_with(&self.windows_dir)
-            || games.iter().any(|game| path.starts_with(game))
+        protected_location(path, &self.windows_dir, games)
             || path.file_name().is_none_or(protected_name)
     }
 
@@ -226,8 +258,14 @@ impl BackgroundPriority {
         while pid != 0 && pid != shell && focused.insert(pid) {
             pid = processes.get(&pid).map_or(0, |entry| entry.parent);
         }
+        let browser_focused = focused.iter().any(|pid| {
+            processes
+                .get(pid)
+                .is_some_and(|entry| browser_name(&entry.filename))
+        });
         self.restore_where(|change| {
             focused.contains(&change.pid)
+                || (browser_focused && change.path.file_name().is_some_and(browser_name))
                 || games.iter().any(|game| change.path.starts_with(game))
                 || !processes.contains_key(&change.pid)
         });
@@ -246,13 +284,19 @@ impl BackgroundPriority {
             return Ok(());
         }
         for entry in processes.values() {
-            if protected_name(&entry.filename)
+            let selected_browser = !browser_focused
+                && self
+                    .browsers
+                    .iter()
+                    .any(|app| entry.filename.eq_ignore_ascii_case(app.filename()));
+            if (protected_name(&entry.filename) && !selected_browser)
                 || focused.contains(&entry.pid)
                 || self.changes.iter().any(|change| change.pid == entry.pid)
-                || !(self
-                    .sync_apps
-                    .iter()
-                    .any(|app| entry.filename.eq_ignore_ascii_case(app.filename()))
+                || !(selected_browser
+                    || self
+                        .sync_apps
+                        .iter()
+                        .any(|app| entry.filename.eq_ignore_ascii_case(app.filename()))
                     || self.paths.iter().any(|path| {
                         path.file_name()
                             .is_some_and(|name| name.eq_ignore_ascii_case(&entry.filename))
@@ -285,9 +329,18 @@ impl BackgroundPriority {
         let process = open(pid, PROCESS_SET_INFORMATION)?;
         let handle = process.as_raw_handle();
         let (path, created) = watch::identity_from_handle(handle, buffer)?;
+        let browser = self.browser_allowed(&path);
         if !self.allowed(&path)
-            || self.protected(&path, games)
-            || !trusted_ancestry(entry.parent, created, shell, processes, buffer)
+            || protected_location(&path, &self.windows_dir, games)
+            || (!browser && path.file_name().is_none_or(protected_name))
+            || !trusted_ancestry(
+                entry.parent,
+                created,
+                shell,
+                processes,
+                browser.then_some(path.as_path()),
+                buffer,
+            )
         {
             return Ok(());
         }
@@ -303,8 +356,14 @@ impl BackgroundPriority {
         entries.push(Change { pid, created, path });
         self.commit_changes(entries)?;
         let result = (|| {
+            let foreground = window_pid(unsafe { GetForegroundWindow() });
             if priority(handle)? != NORMAL_PRIORITY_CLASS
-                || window_pid(unsafe { GetForegroundWindow() }) == pid
+                || foreground == 0
+                || foreground == pid
+                || (browser
+                    && processes
+                        .get(&foreground)
+                        .is_none_or(|entry| browser_name(&entry.filename)))
             {
                 return Ok(false);
             }
@@ -371,15 +430,26 @@ fn trusted_ancestry(
     child_time: u64,
     shell: u32,
     processes: &BTreeMap<u32, watch::ProcessEntry>,
+    permitted_browser: Option<&Path>,
     buffer: &mut [u16],
 ) -> bool {
     reaches_shell(parent, child_time, shell, |pid| {
         let entry = processes.get(&pid)?;
         let (path, created) = identity(pid, buffer).ok()?;
-        let protected =
-            protected_name(&entry.filename) || path.file_name().is_none_or(protected_name);
+        let protected = permitted_browser != Some(path.as_path())
+            && (protected_name(&entry.filename) || path.file_name().is_none_or(protected_name));
         Some((entry.parent, created, protected))
     })
+}
+
+fn browser_name(name: &std::ffi::OsStr) -> bool {
+    Browser::ALL
+        .iter()
+        .any(|browser| name.eq_ignore_ascii_case(browser.filename()))
+}
+
+fn protected_location(path: &Path, windows_dir: &Path, games: &[PathBuf]) -> bool {
+    path.starts_with(windows_dir) || games.iter().any(|game| path.starts_with(game))
 }
 
 fn restore(change: &Change, buffer: &mut [u16]) -> io::Result<()> {

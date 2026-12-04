@@ -1,9 +1,10 @@
 use crate::{
     booster::{Booster, ac_powered},
     catalog::data_dir,
+    memory_check::{self, StandbyTrim},
     power_trial::{AutomaticAction, automatic_action},
     priority::{self, BackgroundPriority},
-    priority_policy::SyncApp,
+    priority_policy::{Browser, SyncApp},
     watch,
 };
 use std::{
@@ -18,6 +19,7 @@ use std::{
 const MANUAL_LIMIT: Duration = Duration::from_secs(60 * 60);
 const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const DETECTION_GRACE: Duration = Duration::from_secs(9);
+const MEMORY_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -39,6 +41,8 @@ impl Mode {
 pub struct Status {
     pub automatic: bool,
     pub keep_power_plan: bool,
+    pub auto_trim: bool,
+    pub memory_result: Option<Result<StandbyTrim, String>>,
     pub running: bool,
     pub power_active: bool,
     pub background: Result<priority::Status, String>,
@@ -52,8 +56,10 @@ pub enum Command {
     AddBackground(String),
     RemoveBackground(PathBuf),
     SetSyncApp(SyncApp, bool),
+    SetBrowser(Browser, bool),
     SetAutomatic(bool),
     KeepPowerPlan(bool),
+    AutoTrim(bool),
     StartManual,
     Stop,
     Exit,
@@ -106,6 +112,9 @@ struct Session {
     power_preference: io::Result<PathBuf>,
     keep_power_plan: bool,
     power_setting_error: Option<String>,
+    auto_trim: bool,
+    memory_result: Option<Result<StandbyTrim, String>>,
+    last_trim: Option<Instant>,
     setting_error: Option<String>,
 }
 
@@ -120,6 +129,8 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
         .as_ref()
         .map_err(|error| io::Error::other(error.to_string()))
         .and_then(|path| read_preference(path));
+    let memory_setting =
+        data_dir().and_then(|dir| read_preference(&dir.join("booster-auto-trim.json")));
     let mut session = Session {
         device: Booster::open().map_err(|err| err.to_string()),
         active: None,
@@ -134,6 +145,9 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
         power_preference,
         keep_power_plan: power_setting.as_ref().copied().unwrap_or(true),
         power_setting_error: power_setting.err().map(|error| error.to_string()),
+        auto_trim: memory_setting.as_ref().copied().unwrap_or(false),
+        memory_result: memory_setting.err().map(|error| Err(error.to_string())),
+        last_trim: None,
         setting_error: setting.err().map(|err| err.to_string()),
     };
     let mut last_status = None;
@@ -157,9 +171,15 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
             }
             Ok(Command::AddBackground(path)) => session.add_background(&path),
             Ok(Command::RemoveBackground(path)) => session.remove_background(&path),
-            Ok(Command::SetSyncApp(app, enabled)) => session.set_sync_app(app, enabled),
+            Ok(Command::SetSyncApp(app, enabled)) => {
+                session.configure_priority(|priority| priority.set_sync_app(app, enabled))
+            }
+            Ok(Command::SetBrowser(app, enabled)) => {
+                session.configure_priority(|priority| priority.set_browser(app, enabled))
+            }
             Ok(Command::SetAutomatic(enabled)) => session.set_automatic(enabled),
             Ok(Command::KeepPowerPlan(keep)) => session.set_keep_power_plan(keep),
+            Ok(Command::AutoTrim(enabled)) => session.set_auto_trim(enabled),
             Ok(Command::StartManual) => session.start_manual(),
             Ok(Command::Stop) => session.stop(),
             Err(RecvTimeoutError::Timeout) => session.check_active(),
@@ -175,10 +195,15 @@ impl Session {
             .map(BackgroundPriority::status)
             .map_err(Clone::clone);
         let lowered = background.as_ref().is_ok_and(|status| status.lowered != 0);
+        let trimmed = self.memory_result.as_ref().is_some_and(Result::is_ok);
         let pending = self.device.as_ref().is_ok_and(Booster::pending);
         let mode = match &self.active {
-            Some(Run::Automatic) if self.power_active || lowered => Mode::ActiveAutomatic,
-            Some(Run::Manual { .. }) if self.power_active || lowered => Mode::ActiveManual,
+            Some(Run::Automatic) if self.power_active || lowered || trimmed => {
+                Mode::ActiveAutomatic
+            }
+            Some(Run::Manual { .. }) if self.power_active || lowered || trimmed => {
+                Mode::ActiveManual
+            }
             None if pending || lowered => Mode::RestoreRequired,
             _ if self.device.is_err() && self.priority.is_err() => Mode::Unavailable,
             _ if self.automatic && !self.suppressed => Mode::Waiting,
@@ -193,6 +218,8 @@ impl Session {
         Status {
             automatic: self.automatic,
             keep_power_plan: self.keep_power_plan,
+            auto_trim: self.auto_trim,
+            memory_result: self.memory_result.clone(),
             running: self.active.is_some(),
             power_active: self.power_active,
             background,
@@ -209,6 +236,35 @@ impl Session {
                 })
                 .or(notice),
         }
+    }
+
+    fn set_auto_trim(&mut self, enabled: bool) {
+        match data_dir()
+            .and_then(|dir| store_preference(&dir.join("booster-auto-trim.json"), enabled))
+        {
+            Ok(()) => {
+                self.auto_trim = enabled;
+                self.memory_result = None;
+                if self.active.is_some() && !self.has_actions() {
+                    self.stop();
+                } else {
+                    self.reconcile();
+                }
+            }
+            Err(error) => {
+                self.memory_result =
+                    Some(Err(format!("Не удалось сохранить настройку RAM: {error}")))
+            }
+        }
+    }
+
+    fn has_actions(&self) -> bool {
+        self.power_active
+            || self.auto_trim
+            || self
+                .priority
+                .as_ref()
+                .is_ok_and(BackgroundPriority::has_rules)
     }
 
     fn set_keep_power_plan(&mut self, keep: bool) {
@@ -323,12 +379,8 @@ impl Session {
         }
         self.power_active =
             !self.keep_power_plan && self.device.as_mut().is_ok_and(|device| device.start(game));
-        if self.power_active
-            || self
-                .priority
-                .as_ref()
-                .is_ok_and(BackgroundPriority::has_rules)
-        {
+        if self.has_actions() {
+            self.memory_result = None;
             self.active = Some(run);
             self.refresh_priority();
         }
@@ -350,18 +402,18 @@ impl Session {
     fn remove_background(&mut self, path: &std::path::Path) {
         if let Ok(priority) = &mut self.priority {
             priority.remove(path);
-            if self.active.is_some() && !self.power_active && !priority.has_rules() {
+            if self.active.is_some() && !self.has_actions() {
                 self.stop();
             }
         }
     }
 
-    fn set_sync_app(&mut self, app: SyncApp, enabled: bool) {
+    fn configure_priority(&mut self, configure: impl FnOnce(&mut BackgroundPriority)) {
         let Ok(priority) = &mut self.priority else {
             return;
         };
-        priority.set_sync_app(app, enabled);
-        if self.active.is_some() && !self.power_active && !priority.has_rules() {
+        configure(priority);
+        if self.active.is_some() && !self.has_actions() {
             self.stop();
         } else {
             self.reconcile();
@@ -407,16 +459,41 @@ impl Session {
                     device.restore();
                 }
                 self.power_active = false;
-                if !self
-                    .priority
-                    .as_ref()
-                    .is_ok_and(BackgroundPriority::has_rules)
-                {
+                if !self.has_actions() {
                     self.stop();
                     return;
                 }
             }
             self.refresh_priority();
+            self.check_memory_pressure();
+        }
+    }
+
+    fn check_memory_pressure(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        if !self.auto_trim
+            || self.memory_result.is_some()
+            || self.detection_lost_at.is_some()
+            || self.games.is_empty()
+            || self
+                .last_trim
+                .is_some_and(|attempt| attempt.elapsed() < MEMORY_COOLDOWN)
+        {
+            return;
+        }
+        let window = unsafe { GetForegroundWindow() };
+        if window.is_null() {
+            return;
+        }
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        if self.games.iter().any(|game| game.pid == pid)
+            && memory_check::windows_low_memory() == Some(true)
+        {
+            self.last_trim = Some(Instant::now());
+            self.memory_result = Some(memory_check::trim_low_priority_standby());
         }
     }
 }

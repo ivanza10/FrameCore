@@ -12,10 +12,20 @@ pub enum Profile {
     FrameCore,
     Cortex,
     LeanFps,
+    MemoryBaseline,
+    MemoryBoost,
+    MemoryTrim,
+    MemoryBoth,
 }
 
 impl Profile {
     pub const ALL: [Self; 4] = [Self::Windows, Self::FrameCore, Self::Cortex, Self::LeanFps];
+    pub const MEMORY: [Self; 4] = [
+        Self::MemoryBaseline,
+        Self::MemoryBoost,
+        Self::MemoryTrim,
+        Self::MemoryBoth,
+    ];
     pub const MIN_ROUNDS: usize = 3;
 
     pub fn label(self) -> &'static str {
@@ -24,11 +34,23 @@ impl Profile {
             Self::FrameCore => "FrameCore",
             Self::Cortex => "Razer Cortex",
             Self::LeanFps => "LeanFPS",
+            Self::MemoryBaseline => "Без буста и очистки",
+            Self::MemoryBoost => "Только буст",
+            Self::MemoryTrim => "Только очистка RAM",
+            Self::MemoryBoth => "Буст и очистка RAM",
         }
     }
 
     pub fn requires_framecore(self) -> bool {
-        self == Self::FrameCore
+        matches!(self, Self::FrameCore | Self::MemoryBoost | Self::MemoryBoth)
+    }
+
+    pub fn requires_trim(self) -> bool {
+        matches!(self, Self::MemoryTrim | Self::MemoryBoth)
+    }
+
+    pub fn memory_series(self) -> bool {
+        matches!(self, Self::MemoryBaseline | Self::MemoryBoost) || self.requires_trim()
     }
 }
 
@@ -51,6 +73,8 @@ pub struct Run {
     pub available_memory_bytes: Option<u64>,
     pub framecore: Option<FrameCoreActions>,
     pub lowered_at_start: usize,
+    #[serde(default)]
+    pub trim_available_bytes: Option<[Option<u64>; 2]>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +82,8 @@ pub struct FrameCoreActions {
     pub power_active: bool,
     pub background_paths: Vec<PathBuf>,
     pub sync_apps: Vec<String>,
+    #[serde(default)]
+    pub browsers: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,11 +100,31 @@ pub struct Summary {
 }
 
 impl Series {
+    pub fn profiles(&self) -> [Profile; 4] {
+        if self
+            .runs
+            .first()
+            .is_some_and(|run| run.profile.memory_series())
+        {
+            Profile::MEMORY
+        } else {
+            Profile::ALL
+        }
+    }
+
+    pub fn minimum_rounds(&self) -> usize {
+        if self.profiles() == Profile::MEMORY {
+            1
+        } else {
+            Profile::MIN_ROUNDS
+        }
+    }
+
     pub fn next(&self) -> Profile {
         // Swap which profile goes first each round to reduce order effects.
         let round = self.rounds();
         let position = self.runs.len() % Profile::ALL.len();
-        Profile::ALL[(round + position) % Profile::ALL.len()]
+        self.profiles()[(round + position) % Profile::ALL.len()]
     }
 
     pub fn completed(&self) -> usize {
@@ -114,7 +160,7 @@ impl Series {
 
     pub fn summary(&self, profile: Profile) -> Option<Summary> {
         let rounds = self.rounds();
-        if rounds < Profile::MIN_ROUNDS {
+        if rounds < self.minimum_rounds() {
             return None;
         }
         let runs: Vec<_> = self.runs[..rounds * Profile::ALL.len()]
@@ -193,10 +239,18 @@ impl Journal {
             runs: Vec::new(),
         });
         series.check(&conditions)?;
+        if run.profile.requires_trim() != run.trim_available_bytes.is_some() {
+            return Err("Факт очистки RAM не соответствует режиму этого прогона.");
+        }
+        let expected = if series.runs.is_empty() && run.profile.memory_series() {
+            Profile::MemoryBaseline
+        } else {
+            series.next()
+        };
         if let Some(actions) = &run.framecore {
             series.check_framecore(actions)?;
         }
-        if series.next() != run.profile || series.runs.iter().any(|saved| saved.csv == run.csv) {
+        if expected != run.profile || series.runs.iter().any(|saved| saved.csv == run.csv) {
             return Err("Серия изменилась или этот замер уже добавлен. CSV сохранён отдельно.");
         }
         series.runs.push(run);
@@ -207,6 +261,50 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separates_all_four_memory_cases_and_rejects_missing_trim() {
+        let conditions = Conditions {
+            executable: "game.exe".into(),
+            presentmon: "presentmon.exe".into(),
+            seconds: 60,
+            diagnostics: true,
+            version: "1".into(),
+        };
+        let mut journal = Journal::default();
+        let name = "memory".to_owned();
+        for (index, profile) in Profile::MEMORY.into_iter().enumerate() {
+            let run = |trim_available_bytes| Run {
+                profile,
+                csv: format!("memory{index}.csv").into(),
+                average_fps: 60.0,
+                low_fps: 20.0 + index as f64,
+                slow_per_minute: 3.0,
+                available_memory_bytes: Some(1000),
+                framecore: None,
+                lowered_at_start: 0,
+                trim_available_bytes,
+            };
+            if profile.requires_trim() {
+                assert!(
+                    journal
+                        .add(name.clone(), conditions.clone(), run(None))
+                        .is_err()
+                );
+            }
+            let sample = profile.requires_trim().then_some([Some(1000), Some(1100)]);
+            journal
+                .add(name.clone(), conditions.clone(), run(sample))
+                .unwrap();
+        }
+        let series = journal.get(&name).unwrap();
+        assert_eq!(series.next(), Profile::MemoryBoost);
+        assert_eq!(series.rounds(), 1);
+        for (i, profile) in Profile::MEMORY.into_iter().enumerate() {
+            assert_eq!(series.summary(profile).unwrap().low_fps, 20.0 + i as f64);
+        }
+        assert!(series.summary(Profile::Cortex).is_none());
+    }
 
     #[test]
     fn compares_three_complete_rounds_and_omits_incomplete_ones() {
@@ -250,8 +348,10 @@ mod tests {
                         power_active: true,
                         background_paths: Vec::new(),
                         sync_apps: Vec::new(),
+                        browsers: Vec::new(),
                     }),
                     lowered_at_start: 0,
+                    trim_available_bytes: None,
                 },
             )
             .unwrap();
@@ -274,6 +374,7 @@ mod tests {
                     power_active: false,
                     background_paths: Vec::new(),
                     sync_apps: Vec::new(),
+                    browsers: Vec::new(),
                 })
                 .is_err()
         );

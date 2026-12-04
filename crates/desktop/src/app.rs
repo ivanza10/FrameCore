@@ -315,6 +315,7 @@ struct App {
     baseline: Option<Baseline>,
     comparison: comparison::Journal,
     comparison_name: String,
+    memory_comparison: bool,
     comparison_status: Option<(String, bool)>,
     series_run: Option<SeriesRun>,
     recorded_boost: RecordedBoost,
@@ -396,6 +397,7 @@ impl App {
             baseline: None,
             comparison: comparison.unwrap_or_default(),
             comparison_name: String::new(),
+            memory_comparison: true,
             comparison_status,
             series_run: None,
             recorded_boost: RecordedBoost::Unknown,
@@ -561,7 +563,9 @@ impl App {
             self.comparison_status = None;
         }
         let (sender, ctx, seconds) = (self.sender.clone(), ctx.clone(), self.seconds);
-        let collect_diagnostics = self.collect_diagnostics;
+        let memory_profile = profile.is_some_and(comparison::Profile::memory_series);
+        let collect_diagnostics = self.collect_diagnostics || memory_profile;
+        let trim_standby = profile.is_some_and(comparison::Profile::requires_trim);
         self.cancel.store(false, Ordering::Relaxed);
         let cancel = Arc::clone(&self.cancel);
         self.started = Some(Instant::now());
@@ -575,6 +579,7 @@ impl App {
                 presentmon,
                 seconds,
                 collect_diagnostics,
+                trim_standby,
                 &cancel,
             );
             post(&sender, &ctx, Event::Benchmark(result));
@@ -592,6 +597,9 @@ impl App {
             .boost_status
             .as_ref()
             .ok_or("Дождитесь статуса Booster.")?;
+        if status.auto_trim {
+            return Err("Отключите автоочистку в Game Boost перед сравнением. В серии очистка запускается по расписанию прогона.".into());
+        }
         if profile.requires_framecore() {
             if boost != RecordedBoost::On {
                 return Err(
@@ -611,7 +619,7 @@ impl App {
             executable: canonical(executable)?,
             presentmon: canonical(presentmon)?,
             seconds: self.seconds,
-            diagnostics: self.collect_diagnostics,
+            diagnostics: self.collect_diagnostics || profile.memory_series(),
             version: env!("CARGO_PKG_VERSION").into(),
         };
         let framecore = profile
@@ -632,8 +640,23 @@ impl App {
                             .collect()
                     },
                 ),
+                browsers: status.background.as_ref().map_or_else(
+                    |_| Vec::new(),
+                    |background| {
+                        background
+                            .browsers
+                            .iter()
+                            .map(|app| app.label().to_owned())
+                            .collect()
+                    },
+                ),
             });
         if let Some(series) = self.comparison.get(&name) {
+            if series.next() != profile {
+                return Err(
+                    "Это название уже используется другой серией. Укажите новое название.".into(),
+                );
+            }
             series.check(&conditions)?;
             if let Some(actions) = &framecore {
                 series.check_framecore(actions)?;
@@ -677,6 +700,17 @@ impl App {
             .capture
             .low_1_fps
             .ok_or("Кадров недостаточно для расчёта 1% Low.")?;
+        let trim_available_bytes = if run.profile.requires_trim() {
+            match &result.standby_trim {
+                Some(Ok(trim)) => Some([trim.available_before_bytes, trim.available_after_bytes]),
+                Some(Err(error)) => {
+                    return Err(format!("{error} Прогон не добавлен, CSV сохранён."));
+                }
+                None => return Err("Очистка не успела выполниться. Прогон не добавлен.".into()),
+            }
+        } else {
+            None
+        };
         let dir = catalog::data_dir().map_err(|error| error.to_string())?;
         self.comparison = comparison::Journal::append(
             &dir,
@@ -691,6 +725,7 @@ impl App {
                 available_memory_bytes: result.median_available_memory,
                 framecore: run.framecore,
                 lowered_at_start: run.lowered_at_start,
+                trim_available_bytes,
             },
         )
         .map_err(|error| format!("Не удалось добавить прогон: {error}"))?;
@@ -1001,7 +1036,7 @@ impl App {
         );
         design::row(
             ui,
-            "Сравнение с Cortex и LeanFPS",
+            "Сравнение буста и очистки RAM",
             "Серии замеров",
             false,
             |ui| {
@@ -1055,8 +1090,20 @@ impl App {
 
     fn comparison_ui(&mut self, ui: &mut Ui) {
         use comparison::{Profile, Series};
-        ui.label("Сравните четыре режима в одной сцене. FrameCore меняет порядок между раундами и показывает медианы после трёх полных раундов.");
         ui.add_enabled_ui(self.started.is_none(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let before = self.memory_comparison;
+                ui.selectable_value(&mut self.memory_comparison, true, "Буст × очистка RAM");
+                ui.selectable_value(
+                    &mut self.memory_comparison,
+                    false,
+                    "FrameCore, Cortex и LeanFPS",
+                );
+                if before != self.memory_comparison {
+                    self.comparison_name.clear();
+                    self.comparison_status = None;
+                }
+            });
             ui.label("Название серии");
             ui.add(
                 TextEdit::singleline(&mut self.comparison_name)
@@ -1069,6 +1116,11 @@ impl App {
                     .selected_text("Открыть сохранённую серию")
                     .show_ui(ui, |ui| {
                         for name in self.comparison.names() {
+                            if self.comparison.get(name).is_some_and(|series| {
+                                series.next().memory_series() != self.memory_comparison
+                            }) {
+                                continue;
+                            }
                             if ui
                                 .selectable_label(self.comparison_name == name, name)
                                 .clicked()
@@ -1080,9 +1132,22 @@ impl App {
                     });
             }
         });
+        if self.memory_comparison {
+            ui.label("Четыре прогона в одной сцене. FrameCore сам выполнит очистку на пятой секунде двух нужных прогонов. Запись нагрузки и памяти включается на все четыре прогона.");
+            ui.weak("Для очистки откройте FrameCore от имени администратора до начала серии. Между прогонами повторите одинаковый разогрев, чтобы эффект очищенного кэша не перешёл в следующий замер.");
+        } else {
+            ui.label("Сравните четыре режима в одной сцене. FrameCore меняет порядок между раундами и показывает медианы после трёх полных раундов.");
+        }
         if !self.comparison_name.trim().is_empty() {
             let series = self.comparison.get(self.comparison_name.trim());
-            let profile = series.map_or(Profile::Windows, Series::next);
+            let default_profile = if self.memory_comparison {
+                Profile::MemoryBaseline
+            } else {
+                Profile::Windows
+            };
+            let profile = series
+                .filter(|series| series.next().memory_series() == self.memory_comparison)
+                .map_or(default_profile, Series::next);
             let completed = series.map_or(0, Series::completed);
             ui.label(format!(
                 "Следующий прогон · {} · раунд {}",
@@ -1094,8 +1159,12 @@ impl App {
                 Profile::FrameCore => "Выключите буст в Cortex и LeanFPS, затем включите Booster FrameCore.",
                 Profile::Cortex => "Оставьте включённым только буст Razer Cortex.",
                 Profile::LeanFps => "Оставьте включённым только буст LeanFPS.",
+                Profile::MemoryBaseline | Profile::MemoryTrim => "Отключите автозапуск и остановите Booster. Cortex и LeanFPS тоже должны быть выключены.",
+                Profile::MemoryBoost | Profile::MemoryBoth => "Включите Booster FrameCore. Cortex и LeanFPS должны быть выключены.",
             });
-            ui.weak("Состояние Cortex, LeanFPS и условия в игре подтверждаете вы. Длительность и запись нагрузки берутся из настроек выше.");
+            if !self.memory_comparison {
+                ui.weak("Состояние Cortex, LeanFPS и условия в игре подтверждаете вы. Длительность и запись нагрузки берутся из настроек выше.");
+            }
             if ui
                 .add_enabled(
                     self.started.is_none(),
@@ -1119,7 +1188,9 @@ impl App {
                     series.completed(),
                     series.rounds()
                 ));
-                if series.rounds() >= Profile::MIN_ROUNDS {
+                if series.next().memory_series() == self.memory_comparison
+                    && series.rounds() >= series.minimum_rounds()
+                {
                     egui::Grid::new("profile_rounds")
                         .striped(true)
                         .show(ui, |ui| {
@@ -1133,7 +1204,7 @@ impl App {
                                 ui.label(heading);
                             }
                             ui.end_row();
-                            for profile in Profile::ALL {
+                            for profile in series.profiles() {
                                 if let Some(summary) = series.summary(profile) {
                                     ui.label(profile.label());
                                     ui.label(format!("{:.1}", summary.average_fps));
@@ -1148,6 +1219,9 @@ impl App {
                             }
                         });
                     ui.weak("Медианы по полным раундам. Выше 1% Low и меньше длинных кадров обычно означают более плавную игру.");
+                    if self.memory_comparison && series.rounds() == 1 {
+                        ui.weak("Пока по одному прогону на режим. Повторите раунды, чтобы проверить, сохраняется ли разница.");
+                    }
                 }
             }
         }
@@ -1291,11 +1365,14 @@ impl App {
             .boost_status
             .as_ref()
             .is_some_and(|status| status.running);
-        let has_background = self
-            .boost_status
-            .as_ref()
-            .and_then(|status| status.background.as_ref().ok())
-            .is_some_and(|status| !status.paths.is_empty());
+        let has_background = self.boost_status.as_ref().is_some_and(|status| {
+            status.auto_trim
+                || status.background.as_ref().is_ok_and(|rules| {
+                    !rules.paths.is_empty()
+                        || !rules.sync_apps.is_empty()
+                        || !rules.browsers.is_empty()
+                })
+        });
         let restore = mode == Some(Mode::RestoreRequired);
         let plan = booster::current_plan_name().unwrap_or_else(|_| "недоступна".into());
         let preserve_cortex = crate::power_trial::is_razer_cortex_plan(&plan);
@@ -1438,10 +1515,48 @@ impl App {
             },
         );
         self.background_apps(ui);
+        design::row(
+            ui,
+            "Очистка RAM при нехватке памяти",
+            "Эксперимент",
+            false,
+            |ui| {
+                let Some(status) = &self.boost_status else {
+                    return;
+                };
+                let mut enabled = status.auto_trim;
+                if ui
+                    .add_enabled(
+                        self.started.is_none(),
+                        egui::Checkbox::new(
+                            &mut enabled,
+                            "Очищать низкоприоритетный кэш при нехватке RAM",
+                        ),
+                    )
+                    .changed()
+                {
+                    let _ = self.booster.input.send(Command::AutoTrim(enabled));
+                }
+                ui.weak("По сигналу Windows и только когда распознанная игра на переднем плане. Одна попытка за сеанс, интервал между попытками не менее 5 минут. FrameCore должен быть запущен от имени администратора.");
+                match &status.memory_result {
+                    Some(Ok(trim)) => show_standby_result(ui, trim),
+                    Some(Err(error)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    None if enabled => {
+                        ui.weak("Очистка ещё не выполнялась в этом сеансе.");
+                    }
+                    None => {}
+                }
+            },
+        );
     }
 
     fn background_apps(&mut self, ui: &mut Ui) {
-        use crate::{boost_session::Command, priority_policy::SyncApp};
+        use crate::{
+            boost_session::Command,
+            priority_policy::{Browser, SyncApp},
+        };
         let hint = self
             .boost_status
             .as_ref()
@@ -1475,6 +1590,28 @@ impl App {
                         let _ = self.booster.input.send(Command::SetSyncApp(app, enabled));
                     }
                 }
+            });
+            ui.separator();
+            ui.label("Снижать приоритет браузеров в фоне");
+            ui.weak("Браузеры остаются открытыми. При возврате в браузер FrameCore возвращает обычный приоритет. Отмечайте браузеры, фоновую работу которых вы готовы замедлить.");
+            ui.horizontal_wrapped(|ui| {
+                for app in Browser::ALL {
+                    let mut enabled = status.browsers.contains(&app);
+                    if ui
+                        .add_enabled(
+                            self.started.is_none(),
+                            egui::Checkbox::new(&mut enabled, app.label()),
+                        )
+                        .changed()
+                    {
+                        let _ = self.booster.input.send(Command::SetBrowser(app, enabled));
+                    }
+                }
+            });
+            ui.collapsing("Как уменьшить расход памяти браузером", |ui| {
+                ui.label("Chrome и Brave: Настройки → Производительность → Экономия памяти. Edge: Настройки → Система и производительность → Спящие вкладки.");
+                ui.label("Яндекс Браузер: в настройках найдите «спящие вкладки» или «энергосбережение». Firefox: в разделе «Основные → Производительность» находятся параметры ускорения. У Firefox управление выгрузкой вкладок зависит от версии.");
+                ui.weak("Аппаратное ускорение переносит часть работы на GPU. Память экономит выгрузка неактивных вкладок. FrameCore оставляет настройки браузера под вашим управлением.");
             });
             if !status.lowered_paths.is_empty() {
                 let active = self
@@ -2321,8 +2458,26 @@ fn show_comparison(
     }
 }
 
+fn show_standby_result(ui: &mut Ui, trim: &memory_check::StandbyTrim) {
+    ui.label("Очистка низкоприоритетного standby-кэша выполнена.");
+    if let (Some(before), Some(after)) = (trim.available_before_bytes, trim.available_after_bytes) {
+        ui.weak(format!(
+            "Доступно RAM до и после: {} → {} МиБ.",
+            before / 1_048_576,
+            after / 1_048_576
+        ));
+    }
+}
+
 fn show_result(ui: &mut Ui, result: &capture::Benchmark) {
     let data = &result.capture;
+    match &result.standby_trim {
+        Some(Ok(trim)) => show_standby_result(ui, trim),
+        Some(Err(error)) => {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        None => {}
+    }
     if result.cancelled {
         ui.weak("Замер остановлен досрочно. Результаты рассчитаны по записанному отрезку.");
     }

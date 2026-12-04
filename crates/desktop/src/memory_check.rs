@@ -13,6 +13,15 @@ use windows_sys::Win32::System::{
     ProcessStatus::{K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
     Threading::GetCurrentProcess,
 };
+use windows_sys::Win32::{
+    Foundation::{ERROR_NOT_ALL_ASSIGNED, GetLastError, LUID, RtlNtStatusToDosError},
+    Security::{
+        AdjustTokenPrivileges, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+        RevertToSelf, SE_PRIVILEGE_ENABLED, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES, TOKEN_QUERY,
+    },
+    System::Threading::{GetCurrentThread, OpenThreadToken},
+};
 
 pub struct ProcessMemory {
     pub name: String,
@@ -70,7 +79,7 @@ pub fn take_snapshot(with_processes: bool) -> Result<Snapshot, String> {
     })
 }
 
-fn windows_low_memory() -> Option<bool> {
+pub fn windows_low_memory() -> Option<bool> {
     let handle = unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) };
     if handle.is_null() {
         return None;
@@ -80,6 +89,103 @@ fn windows_low_memory() -> Option<bool> {
     let mut low = 0;
     (unsafe { QueryMemoryResourceNotification(notification.as_raw_handle(), &mut low) } != 0)
         .then_some(low != 0)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct StandbyTrim {
+    pub available_before_bytes: Option<u64>,
+    pub available_after_bytes: Option<u64>,
+    pub before_qpc: Option<i64>,
+    pub after_qpc: Option<i64>,
+}
+
+// SystemMemoryListInformation and MemoryPurgeLowPriorityStandbyList are NT interfaces.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSetSystemInformation(class: u32, buffer: *mut std::ffi::c_void, length: u32) -> i32;
+}
+
+struct ThreadImpersonation;
+
+impl Drop for ThreadImpersonation {
+    fn drop(&mut self) {
+        unsafe { RevertToSelf() };
+    }
+}
+
+pub fn trim_low_priority_standby() -> Result<StandbyTrim, String> {
+    // Enable the privilege on this thread's impersonation token only.
+    if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let _impersonation = ThreadImpersonation;
+    let mut token = std::ptr::null_mut();
+    if unsafe {
+        OpenThreadToken(
+            GetCurrentThread(),
+            TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
+            1,
+            &mut token,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut luid = LUID::default();
+    let privilege = windows_sys::core::w!("SeProfileSingleProcessPrivilege");
+    if unsafe { LookupPrivilegeValueW(std::ptr::null(), privilege, &mut luid) } == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    if unsafe {
+        AdjustTokenPrivileges(
+            token.as_raw_handle(),
+            0,
+            &privileges,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    if unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED {
+        return Err(
+            "Для теста очистки standby-кэша запустите FrameCore от имени администратора.".into(),
+        );
+    }
+    let available_before_bytes = memory().map(|snapshot| snapshot.available_bytes);
+    let before_qpc = crate::diagnostics::qpc().ok();
+    const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;
+    const PURGE_LOW_PRIORITY_STANDBY: u32 = 5;
+    let mut command = PURGE_LOW_PRIORITY_STANDBY;
+    let status = unsafe {
+        NtSetSystemInformation(
+            SYSTEM_MEMORY_LIST_INFORMATION,
+            (&mut command as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if status < 0 {
+        return Err(format!(
+            "Windows отклонила очистку standby-кэша: {}",
+            io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
+        ));
+    }
+    Ok(StandbyTrim {
+        available_before_bytes,
+        before_qpc,
+        after_qpc: crate::diagnostics::qpc().ok(),
+        available_after_bytes: memory().map(|snapshot| snapshot.available_bytes),
+    })
 }
 
 pub struct OwnTrim {

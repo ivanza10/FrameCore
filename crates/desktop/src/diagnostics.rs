@@ -106,7 +106,7 @@ pub(crate) fn memory() -> Option<Memory> {
     })
 }
 
-fn qpc() -> io::Result<i64> {
+pub(crate) fn qpc() -> io::Result<i64> {
     let mut ticks = 0;
     // The pointer is valid for one signed 64-bit counter value.
     if unsafe { QueryPerformanceCounter(&mut ticks) } == 0 {
@@ -162,6 +162,8 @@ struct Report {
     game_pid: u32,
     power_plan_at_start: Option<String>,
     power_plan_at_end: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    standby_experiment: Option<Result<crate::memory_check::StandbyTrim, String>>,
     samples: Vec<Sample>,
 }
 
@@ -210,6 +212,7 @@ impl Recorder {
                 game_pid,
                 power_plan_at_start: booster::current_plan_name().ok(),
                 power_plan_at_end: None,
+                standby_experiment: None,
                 samples: Vec::new(),
             },
             system,
@@ -306,6 +309,13 @@ impl Recorder {
         file.as_file().sync_all()?;
         file.persist(path)?;
         Ok(())
+    }
+
+    pub fn record_standby(
+        &mut self,
+        outcome: Option<Result<crate::memory_check::StandbyTrim, String>>,
+    ) {
+        self.report.standby_experiment = outcome;
     }
 }
 

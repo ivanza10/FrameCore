@@ -61,6 +61,70 @@ impl SyncApp {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(windows, derive(serde::Deserialize, serde::Serialize))]
+pub enum Browser {
+    Chrome,
+    Yandex,
+    Edge,
+    Firefox,
+    Brave,
+}
+
+impl Browser {
+    pub const ALL: [Self; 5] = [
+        Self::Chrome,
+        Self::Yandex,
+        Self::Edge,
+        Self::Firefox,
+        Self::Brave,
+    ];
+
+    #[cfg(windows)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chrome => "Chrome",
+            Self::Yandex => "Яндекс Браузер",
+            Self::Edge => "Edge",
+            Self::Firefox => "Firefox",
+            Self::Brave => "Brave",
+        }
+    }
+
+    pub fn filename(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome.exe",
+            Self::Yandex => "browser.exe",
+            Self::Edge => "msedge.exe",
+            Self::Firefox => "firefox.exe",
+            Self::Brave => "brave.exe",
+        }
+    }
+
+    pub fn matches_installation(self, relative: &Path) -> bool {
+        let folder = match self {
+            Self::Chrome => ["Google", "Chrome", "Application"].as_slice(),
+            Self::Yandex => ["Yandex", "YandexBrowser", "Application"].as_slice(),
+            Self::Edge => ["Microsoft", "Edge", "Application"].as_slice(),
+            Self::Firefox => ["Mozilla Firefox"].as_slice(),
+            Self::Brave => ["BraveSoftware", "Brave-Browser", "Application"].as_slice(),
+        };
+        relative
+            .components()
+            .map(|part| match part {
+                Component::Normal(value) => Some(value),
+                _ => None,
+            })
+            .zip(folder.iter().copied().chain([self.filename()]))
+            .filter(|(part, expected)| {
+                part.is_some_and(|value| value.eq_ignore_ascii_case(expected))
+            })
+            .count()
+            == folder.len() + 1
+            && relative.components().count() == folder.len() + 1
+    }
+}
+
 pub fn protected_name(name: &OsStr) -> bool {
     [
         "framecore.exe",
@@ -142,6 +206,22 @@ pub fn reaches_shell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_rules_identify_installations_and_skip_other_copies() {
+        for (app, path) in Browser::ALL.into_iter().zip([
+            "google/Chrome/Application/chrome.EXE",
+            "Yandex/YandexBrowser/Application/browser.exe",
+            "Microsoft/Edge/Application/msedge.exe",
+            "Mozilla Firefox/firefox.exe",
+            "BraveSoftware/Brave-Browser/Application/brave.exe",
+        ]) {
+            assert!(app.matches_installation(Path::new(path)));
+            assert!(protected_name(OsStr::new(app.filename())));
+            assert!(!app.matches_installation(Path::new(app.filename())));
+            assert!(!app.matches_installation(&Path::new(path).join("extension")));
+        }
+    }
 
     #[test]
     fn sync_rules_require_exact_installation_layout() {
