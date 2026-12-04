@@ -3,6 +3,7 @@ use crate::{
     catalog::data_dir,
     power_trial::{AutomaticAction, automatic_action},
     priority::{self, BackgroundPriority},
+    priority_policy::SyncApp,
     watch,
 };
 use std::{
@@ -49,6 +50,7 @@ pub enum Command {
     GamePaths(Vec<PathBuf>),
     AddBackground(String),
     RemoveBackground(PathBuf),
+    SetSyncApp(SyncApp, bool),
     SetAutomatic(bool),
     StartManual,
     Stop,
@@ -142,6 +144,7 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
             }
             Ok(Command::AddBackground(path)) => session.add_background(&path),
             Ok(Command::RemoveBackground(path)) => session.remove_background(&path),
+            Ok(Command::SetSyncApp(app, enabled)) => session.set_sync_app(app, enabled),
             Ok(Command::SetAutomatic(enabled)) => session.set_automatic(enabled),
             Ok(Command::StartManual) => session.start_manual(),
             Ok(Command::Stop) => session.stop(),
@@ -315,6 +318,18 @@ impl Session {
             if self.active.is_some() && !self.power_active && !priority.has_rules() {
                 self.stop();
             }
+        }
+    }
+
+    fn set_sync_app(&mut self, app: SyncApp, enabled: bool) {
+        let Ok(priority) = &mut self.priority else {
+            return;
+        };
+        priority.set_sync_app(app, enabled);
+        if self.active.is_some() && !self.power_active && !priority.has_rules() {
+            self.stop();
+        } else {
+            self.reconcile();
         }
     }
 

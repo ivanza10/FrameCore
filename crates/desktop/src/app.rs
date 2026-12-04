@@ -1158,7 +1158,7 @@ impl App {
     }
 
     fn background_apps(&mut self, ui: &mut Ui) {
-        use boost_session::Command;
+        use crate::{boost_session::Command, priority_policy::SyncApp};
         let hint = self
             .boost_status
             .as_ref()
@@ -1177,8 +1177,42 @@ impl App {
                     return;
                 }
             };
-            ui.label("Во время сеанса снижать обычный приоритет выбранных фоновых программ до «Ниже обычного».");
-            ui.weak("Добавляйте только программы, которые готовы замедлить. Выбранные программы продолжат работу. Если открыть их окно, FrameCore вернёт исходный приоритет.");
+            ui.label("Снижать приоритет фоновой синхронизации во время игры");
+            ui.weak("Отметьте нужные программы. FrameCore найдёт их в стандартных папках, когда работает Booster. Синхронизация может идти медленнее. При переключении на окно программы приоритет восстановится.");
+            ui.horizontal_wrapped(|ui| {
+                for app in SyncApp::ALL {
+                    let mut enabled = status.sync_apps.contains(&app);
+                    if ui
+                        .add_enabled(
+                            self.started.is_none(),
+                            egui::Checkbox::new(&mut enabled, app.label()),
+                        )
+                        .changed()
+                    {
+                        let _ = self.booster.input.send(Command::SetSyncApp(app, enabled));
+                    }
+                }
+            });
+            if !status.lowered_paths.is_empty() {
+                let active = self
+                    .boost_status
+                    .as_ref()
+                    .is_some_and(|status| status.running);
+                ui.label(if active {
+                    "Сниженный приоритет"
+                } else {
+                    "Ожидают восстановления"
+                });
+                for path in &status.lowered_paths {
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy();
+                    ui.label(name).on_hover_text(path.display().to_string());
+                }
+            }
+            ui.separator();
+            ui.label("Добавить другую фоновую программу");
             ui.label("Путь к файлу фоновой программы (.exe)");
             ui.add_enabled(
                 !self.inventory_pending && self.started.is_none(),
@@ -1201,7 +1235,7 @@ impl App {
                     .send(Command::AddBackground(self.background_exe.clone()));
             }
             if status.paths.is_empty() {
-                ui.weak("Выбранных программ нет.");
+                ui.weak("Свои программы пока не добавлены.");
             }
             for path in &status.paths {
                 ui.horizontal_wrapped(|ui| {

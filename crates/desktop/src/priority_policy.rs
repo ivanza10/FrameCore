@@ -1,4 +1,65 @@
-use std::ffi::OsStr;
+use std::{
+    ffi::OsStr,
+    path::{Component, Path},
+};
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(windows, derive(serde::Deserialize, serde::Serialize))]
+pub enum SyncApp {
+    OneDrive,
+    Dropbox,
+    GoogleDrive,
+}
+
+impl SyncApp {
+    pub const ALL: [Self; 3] = [Self::OneDrive, Self::Dropbox, Self::GoogleDrive];
+
+    #[cfg(windows)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OneDrive => "OneDrive",
+            Self::Dropbox => "Dropbox",
+            Self::GoogleDrive => "Google Drive",
+        }
+    }
+
+    pub fn filename(self) -> &'static str {
+        match self {
+            Self::OneDrive => "OneDrive.exe",
+            Self::Dropbox => "Dropbox.exe",
+            Self::GoogleDrive => "GoogleDriveFS.exe",
+        }
+    }
+
+    pub fn matches_installation(self, relative: &Path) -> bool {
+        let parts: Vec<_> = relative.components().collect();
+        let matches = |part, name| matches!(part, Component::Normal(value) if value.eq_ignore_ascii_case(name));
+        match (self, parts.as_slice()) {
+            (Self::OneDrive, &[vendor, app, exe]) => {
+                matches(vendor, "Microsoft")
+                    && matches(app, "OneDrive")
+                    && matches(exe, self.filename())
+            }
+            (Self::Dropbox, &[app, client, exe]) => {
+                matches(app, "Dropbox")
+                    && matches(client, "Client")
+                    && matches(exe, self.filename())
+            }
+            (Self::GoogleDrive, &[vendor, app, Component::Normal(version), exe]) => {
+                matches(vendor, "Google")
+                    && matches(app, "Drive File Stream")
+                    && version.to_str().is_some_and(|version| {
+                        version.contains('.')
+                            && version.split('.').all(|part| {
+                                !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                            })
+                    })
+                    && matches(exe, self.filename())
+            }
+            _ => false,
+        }
+    }
+}
 
 pub fn protected_name(name: &OsStr) -> bool {
     [
@@ -81,6 +142,34 @@ pub fn reaches_shell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_rules_require_exact_installation_layout() {
+        for (app, path) in [
+            (SyncApp::OneDrive, "microsoft/OneDrive/ONEDRIVE.EXE"),
+            (SyncApp::Dropbox, "Dropbox/Client/Dropbox.exe"),
+            (
+                SyncApp::GoogleDrive,
+                "Google/Drive File Stream/111.0.2.0/GoogleDriveFS.exe",
+            ),
+        ] {
+            assert!(app.matches_installation(Path::new(path)));
+            assert!(!app.matches_installation(Path::new(app.filename())));
+            assert!(
+                SyncApp::ALL
+                    .into_iter()
+                    .filter(|candidate| candidate.matches_installation(Path::new(path)))
+                    .eq([app])
+            );
+        }
+        assert!(
+            !SyncApp::OneDrive
+                .matches_installation(Path::new("Microsoft/OneDrive/old/OneDrive.exe"))
+        );
+        assert!(!SyncApp::GoogleDrive.matches_installation(Path::new(
+            "Google/Drive File Stream/backup/GoogleDriveFS.exe"
+        )));
+    }
 
     #[test]
     fn protects_browsers_and_launchers_case_insensitively() {

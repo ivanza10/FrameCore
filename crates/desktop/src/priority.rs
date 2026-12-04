@@ -1,6 +1,6 @@
 use crate::{
     catalog,
-    priority_policy::{protected_name, reaches_shell, restore_priority},
+    priority_policy::{SyncApp, protected_name, reaches_shell, restore_priority},
     watch,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -35,7 +35,9 @@ struct Change {
 #[derive(Clone, Eq, PartialEq)]
 pub struct Status {
     pub paths: Vec<PathBuf>,
+    pub sync_apps: BTreeSet<SyncApp>,
     pub lowered: usize,
+    pub lowered_paths: BTreeSet<PathBuf>,
     pub error: Option<String>,
 }
 
@@ -43,6 +45,8 @@ pub struct BackgroundPriority {
     _lock: File,
     dir: PathBuf,
     paths: Vec<PathBuf>,
+    sync_apps: BTreeSet<SyncApp>,
+    install_roots: Vec<PathBuf>,
     changes: Vec<Change>,
     error: Option<String>,
     windows_dir: PathBuf,
@@ -74,8 +78,19 @@ impl BackgroundPriority {
         )
         .canonicalize()?;
         let mut priority = Self {
-            paths: load(&dir.join("background-apps.json"))?,
+            paths: Vec::new(),
+            sync_apps: BTreeSet::new(),
             changes: load(&dir.join("background-priority-session.json"))?,
+            install_roots: [
+                "LOCALAPPDATA",
+                "ProgramW6432",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+            ]
+            .into_iter()
+            .filter_map(env::var_os)
+            .filter_map(|root| PathBuf::from(root).canonicalize().ok())
+            .collect(),
             _lock: lock,
             dir,
             error: None,
@@ -83,11 +98,13 @@ impl BackgroundPriority {
             desktop_session,
         };
         priority.restore_all();
+        priority.paths = load(&priority.dir.join("background-apps.json"))?;
+        priority.sync_apps = load(&priority.dir.join("background-sync-apps.json"))?;
         Ok(priority)
     }
 
     pub fn has_rules(&self) -> bool {
-        !self.paths.is_empty()
+        !self.paths.is_empty() || !self.sync_apps.is_empty()
     }
 
     pub fn has_changes(&self) -> bool {
@@ -97,7 +114,13 @@ impl BackgroundPriority {
     pub fn status(&self) -> Status {
         Status {
             paths: self.paths.clone(),
+            sync_apps: self.sync_apps.clone(),
             lowered: self.changes.len(),
+            lowered_paths: self
+                .changes
+                .iter()
+                .map(|change| change.path.clone())
+                .collect(),
             error: self.error.clone(),
         }
     }
@@ -130,10 +153,48 @@ impl BackgroundPriority {
         match store(&self.dir, "background-apps.json", &paths) {
             Ok(()) => {
                 self.paths = paths;
-                self.restore_where(|change| change.path == path);
+                self.restore_revoked();
             }
             Err(error) => self.error = Some(error.to_string()),
         }
+    }
+
+    pub fn set_sync_app(&mut self, app: SyncApp, enabled: bool) {
+        let mut apps = self.sync_apps.clone();
+        if enabled {
+            apps.insert(app);
+        } else {
+            apps.remove(&app);
+        }
+        match store(&self.dir, "background-sync-apps.json", &apps) {
+            Ok(()) => {
+                self.sync_apps = apps;
+                self.error = None;
+                self.restore_revoked();
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn restore_revoked(&mut self) {
+        let paths: BTreeSet<_> = self
+            .changes
+            .iter()
+            .filter(|change| !self.allowed(&change.path))
+            .map(|change| change.path.clone())
+            .collect();
+        self.restore_where(|change| paths.contains(&change.path));
+    }
+
+    fn allowed(&self, path: &Path) -> bool {
+        self.paths.iter().any(|entry| entry == path)
+            || self.install_roots.iter().any(|root| {
+                path.strip_prefix(root).ok().is_some_and(|relative| {
+                    self.sync_apps
+                        .iter()
+                        .any(|app| app.matches_installation(relative))
+                })
+            })
     }
 
     fn protected(&self, path: &Path, games: &[PathBuf]) -> bool {
@@ -143,11 +204,13 @@ impl BackgroundPriority {
     }
 
     pub fn refresh(&mut self, games: &[PathBuf]) {
-        if self.paths.is_empty() {
+        self.restore_revoked();
+        if !self.has_rules() {
             return;
         }
         if let Err(error) = self.refresh_inner(games) {
             self.error = Some(format!("Фоновый приоритет: {error}"));
+            self.restore_all();
         }
     }
 
@@ -179,16 +242,21 @@ impl BackgroundPriority {
                 .file_name()
                 .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
         {
+            self.restore_all();
             return Ok(());
         }
         for entry in processes.values() {
             if protected_name(&entry.filename)
                 || focused.contains(&entry.pid)
                 || self.changes.iter().any(|change| change.pid == entry.pid)
-                || !self.paths.iter().any(|path| {
-                    path.file_name()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(&entry.filename))
-                })
+                || !(self
+                    .sync_apps
+                    .iter()
+                    .any(|app| entry.filename.eq_ignore_ascii_case(app.filename()))
+                    || self.paths.iter().any(|path| {
+                        path.file_name()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&entry.filename))
+                    }))
             {
                 continue;
             }
@@ -217,7 +285,7 @@ impl BackgroundPriority {
         let process = open(pid, PROCESS_SET_INFORMATION)?;
         let handle = process.as_raw_handle();
         let (path, created) = watch::identity_from_handle(handle, buffer)?;
-        if !self.paths.contains(&path)
+        if !self.allowed(&path)
             || self.protected(&path, games)
             || !trusted_ancestry(entry.parent, created, shell, processes, buffer)
         {
