@@ -1,4 +1,5 @@
 use crate::{
+    background_actions::{AppStatus, Apps, SearchPause, SearchStatus},
     booster::{Booster, ac_powered},
     catalog::data_dir,
     memory_check::{self, StandbyTrim},
@@ -50,6 +51,8 @@ pub struct Status {
     pub notice: Option<(String, bool)>,
     pub last_session: Option<SessionReport>,
     pub comparison_hold: bool,
+    pub closing: Result<AppStatus, String>,
+    pub search: Result<SearchStatus, String>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -61,6 +64,8 @@ pub struct SessionReport {
     pub eco_processes: usize,
     pub memory_processes: usize,
     pub standby: bool,
+    pub closed_apps: Vec<String>,
+    pub search_stopped: bool,
 }
 
 pub enum Command {
@@ -73,6 +78,9 @@ pub enum Command {
     SetBrowsers(bool),
     SetEfficiency(bool),
     SetMemoryPriority(bool),
+    AddClosingApp(String),
+    RemoveClosingApp(PathBuf),
+    PauseWindowsSearch(bool),
     PrepareComparison(bool),
     EndComparison,
     SetAutomatic(bool),
@@ -137,6 +145,11 @@ struct Session {
     session_report: Option<(Instant, SessionReport)>,
     last_session: Option<SessionReport>,
     comparison_hold: bool,
+    closing: Result<Apps, String>,
+    search: Result<SearchPause, String>,
+    extra_actions_started: bool,
+    closing_started: bool,
+    search_started: bool,
 }
 
 fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
@@ -173,6 +186,11 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
         session_report: None,
         last_session: None,
         comparison_hold: false,
+        closing: Apps::open().map_err(|error| error.to_string()),
+        search: SearchPause::open().map_err(|error| error.to_string()),
+        extra_actions_started: false,
+        closing_started: false,
+        search_started: false,
     };
     let mut last_status = None;
     loop {
@@ -181,13 +199,17 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
             report(status.clone());
             last_status = Some(status);
         }
-        let message = if session.active.is_some() {
-            commands.recv_timeout(CHECK_INTERVAL)
-        } else {
-            commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        };
+        let message =
+            if session.active.is_some() || session.closing.as_ref().is_ok_and(Apps::pending) {
+                commands.recv_timeout(CHECK_INTERVAL)
+            } else {
+                commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            };
         match message {
-            Ok(Command::Exit) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(Command::Exit) | Err(RecvTimeoutError::Disconnected) => {
+                session.stop();
+                return;
+            }
             Ok(Command::Sessions(state)) => session.update_games(state),
             Ok(Command::GamePaths(paths)) => {
                 session.game_paths = Some(paths);
@@ -216,6 +238,21 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
                     session.configure_priority(|priority| priority.set_memory_priority(enabled));
                 }
             }
+            Ok(Command::AddClosingApp(path)) => session.add_closing_app(&path),
+            Ok(Command::RemoveClosingApp(path)) => {
+                if session.active.is_none()
+                    && let Ok(apps) = &mut session.closing
+                {
+                    apps.set_rule(path, false);
+                }
+            }
+            Ok(Command::PauseWindowsSearch(enabled)) => {
+                if session.active.is_none()
+                    && let Ok(search) = &mut session.search
+                {
+                    search.set_enabled(enabled);
+                }
+            }
             Ok(Command::SetAutomatic(enabled)) => session.set_automatic(enabled),
             Ok(Command::KeepPowerPlan(keep)) => session.set_keep_power_plan(keep),
             Ok(Command::AutoTrim(enabled)) => session.set_auto_trim(enabled),
@@ -230,6 +267,16 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
 
 impl Session {
     fn status(&mut self) -> Status {
+        let mut closing = self
+            .closing
+            .as_mut()
+            .map(Apps::status)
+            .map_err(|error| error.clone());
+        let search = self
+            .search
+            .as_ref()
+            .map(SearchPause::status)
+            .map_err(Clone::clone);
         let background = self
             .priority
             .as_ref()
@@ -248,14 +295,33 @@ impl Session {
             }
         }
         let pending = self.device.as_ref().is_ok_and(Booster::pending);
+        let service_stopped =
+            self.search_started && search.as_ref().is_ok_and(|status| status.stopped);
+        if self.active.is_some()
+            && !self.closing_started
+            && let Ok(status) = &mut closing
+        {
+            status.closed.clear();
+        }
+        let closed = self.closing_started
+            && closing
+                .as_ref()
+                .is_ok_and(|status| !status.closed.is_empty());
+        let changed = self.power_active || lowered || trimmed || service_stopped || closed;
+        let extra_pending = search.as_ref().is_ok_and(|status| status.pending)
+            || closing.as_ref().is_ok_and(|status| status.restoring);
+        if let Some((_, report)) = &mut self.session_report {
+            report.search_stopped |= service_stopped;
+            if self.closing_started
+                && let Ok(status) = &closing
+            {
+                report.closed_apps.clone_from(&status.closed);
+            }
+        }
         let mode = match &self.active {
-            Some(Run::Automatic) if self.power_active || lowered || trimmed => {
-                Mode::ActiveAutomatic
-            }
-            Some(Run::Manual { .. }) if self.power_active || lowered || trimmed => {
-                Mode::ActiveManual
-            }
-            None if pending || lowered => Mode::RestoreRequired,
+            Some(Run::Automatic) if changed => Mode::ActiveAutomatic,
+            Some(Run::Manual { .. }) if changed => Mode::ActiveManual,
+            None if pending || lowered || extra_pending => Mode::RestoreRequired,
             _ if self.device.is_err() && self.priority.is_err() => Mode::Unavailable,
             _ if self.automatic && !self.suppressed && !self.comparison_hold => Mode::Waiting,
             _ => Mode::Off,
@@ -277,6 +343,8 @@ impl Session {
             mode,
             last_session: self.last_session.clone(),
             comparison_hold: self.comparison_hold,
+            closing,
+            search,
             notice: self
                 .setting_error
                 .as_ref()
@@ -314,6 +382,11 @@ impl Session {
     fn has_actions(&self) -> bool {
         self.power_active
             || self.auto_trim
+            || self
+                .closing
+                .as_ref()
+                .is_ok_and(|apps| !apps.paths().is_empty())
+            || self.search.as_ref().is_ok_and(SearchPause::enabled)
             || self
                 .priority
                 .as_ref()
@@ -465,6 +538,9 @@ impl Session {
         self.power_active =
             !self.keep_power_plan && self.device.as_mut().is_ok_and(|device| device.start(game));
         if self.has_actions() {
+            self.extra_actions_started = false;
+            self.closing_started = false;
+            self.search_started = false;
             self.memory_result = None;
             self.session_report = Some((
                 Instant::now(),
@@ -475,8 +551,23 @@ impl Session {
             ));
             self.active = Some(run);
             self.refresh_priority();
+            self.apply_extra_actions();
         }
         self.active.is_some()
+    }
+
+    fn add_closing_app(&mut self, path: &str) {
+        if self.active.is_some() {
+            return;
+        }
+        if let (Ok(apps), Ok(priority), Some(games)) =
+            (&mut self.closing, &self.priority, &self.game_paths)
+        {
+            match priority.validate_close_path(path, games) {
+                Ok(path) => apps.set_rule(path, true),
+                Err(error) => apps.notice(error.to_string()),
+            }
+        }
     }
 
     fn add_background(&mut self, path: &str) {
@@ -527,6 +618,9 @@ impl Session {
             self.last_session = Some(report);
         }
         self.active = None;
+        self.extra_actions_started = false;
+        self.closing_started = false;
+        self.search_started = false;
         self.power_active = false;
         self.suppressed = !self.games.is_empty();
         if let Ok(device) = &mut self.device {
@@ -534,6 +628,12 @@ impl Session {
         }
         if let Ok(priority) = &mut self.priority {
             priority.restore_all();
+        }
+        if let Ok(apps) = &mut self.closing {
+            apps.stop();
+        }
+        if let Ok(search) = &mut self.search {
+            search.restore();
         }
     }
 
@@ -561,14 +661,50 @@ impl Session {
                 }
             }
             self.refresh_priority();
+            self.apply_extra_actions();
+            if let Ok(search) = &mut self.search {
+                search.observe();
+            }
             self.check_memory_pressure();
         }
     }
 
-    fn check_memory_pressure(&mut self) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId,
+    fn apply_extra_actions(&mut self) {
+        if self.extra_actions_started || self.detection_lost_at.is_some() {
+            return;
+        }
+        let Some(game_pid) = self.foreground_game() else {
+            return;
         };
+        self.extra_actions_started = true;
+        if let (Ok(apps), Ok(priority), Some(games)) =
+            (&mut self.closing, &self.priority, &self.game_paths)
+            && !apps.paths().is_empty()
+        {
+            match priority.close_targets(apps.paths(), games) {
+                Ok(targets) => self.closing_started = apps.start(targets, game_pid),
+                Err(error) => {
+                    apps.notice(format!("Не удалось проверить фоновые приложения: {error}"))
+                }
+            }
+        }
+        if let Ok(search) = &mut self.search
+            && !search.pending()
+        {
+            search.pause();
+            self.search_started = search.pending();
+        }
+    }
+
+    fn foreground_game(&self) -> Option<u32> {
+        if self.games.is_empty() {
+            return None;
+        }
+        let pid = crate::background_actions::foreground_pid();
+        self.games.iter().any(|game| game.pid == pid).then_some(pid)
+    }
+
+    fn check_memory_pressure(&mut self) {
         if !self.auto_trim
             || self.memory_result.is_some()
             || self.detection_lost_at.is_some()
@@ -579,15 +715,7 @@ impl Session {
         {
             return;
         }
-        let window = unsafe { GetForegroundWindow() };
-        if window.is_null() {
-            return;
-        }
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(window, &mut pid) };
-        if self.games.iter().any(|game| game.pid == pid)
-            && memory_check::windows_low_memory() == Some(true)
-        {
+        if self.foreground_game().is_some() && memory_check::windows_low_memory() == Some(true) {
             self.last_trim = Some(Instant::now());
             self.memory_result = Some(memory_check::trim_low_priority_standby());
         }

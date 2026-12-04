@@ -5,6 +5,8 @@ mod app;
 #[cfg(windows)]
 mod background;
 #[cfg(windows)]
+mod background_actions;
+#[cfg(windows)]
 mod boost_session;
 #[cfg(windows)]
 mod booster;

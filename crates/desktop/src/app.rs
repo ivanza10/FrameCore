@@ -304,6 +304,7 @@ struct App {
     booster: boost_session::Service,
     boost_status: Option<boost_session::Status>,
     background_exe: String,
+    closing_exe: String,
     memory_before: Option<memory_check::Snapshot>,
     memory_after: Option<memory_check::Snapshot>,
     memory_pending: bool,
@@ -378,6 +379,7 @@ impl App {
             booster,
             boost_status: None,
             background_exe: String::new(),
+            closing_exe: String::new(),
             memory_before: None,
             memory_after: None,
             memory_pending: false,
@@ -608,6 +610,11 @@ impl App {
                     .background
                     .as_ref()
                     .is_ok_and(|background| background.memory_priority),
+                closing_apps: status
+                    .closing
+                    .as_ref()
+                    .map_or_else(|_| Vec::new(), |apps| apps.paths.clone()),
+                pause_windows_search: status.search.as_ref().is_ok_and(|search| search.enabled),
                 background_paths: status
                     .background
                     .as_ref()
@@ -1575,6 +1582,15 @@ impl App {
                     if status.memory_result.as_ref().is_some_and(Result::is_ok) && status.running {
                         ui.label("Очистка кэша выполнена");
                     }
+                    if status.running
+                        && let Ok(apps) = &status.closing
+                        && !apps.closed.is_empty()
+                    {
+                        ui.label(format!("Закрыты приложения: {}", apps.closed.join(", ")));
+                    }
+                    if status.search.as_ref().is_ok_and(|search| search.stopped) {
+                        ui.label("Индексация Windows Search приостановлена");
+                    }
                     if !active && !restore && automatic && !running {
                         ui.weak(if recognized {
                             "Игра найдена. Проверь действия Booster в дополнительных настройках."
@@ -1620,7 +1636,21 @@ impl App {
                                         "Выполнялась очистка низкоприоритетного standby-кэша.",
                                     );
                                 }
-                                if report.cpu_processes == 0 && !report.power && !report.standby {
+                                if !report.closed_apps.is_empty() {
+                                    ui.label(format!(
+                                        "Закрывались приложения: {}",
+                                        report.closed_apps.join(", ")
+                                    ));
+                                }
+                                if report.search_stopped {
+                                    ui.label("Индексация Windows Search приостанавливалась.");
+                                }
+                                if report.cpu_processes == 0
+                                    && !report.power
+                                    && !report.standby
+                                    && report.closed_apps.is_empty()
+                                    && !report.search_stopped
+                                {
                                     ui.weak("Дополнительных изменений за сеанс не было.");
                                 }
                             },
@@ -1708,6 +1738,7 @@ impl App {
             },
         );
         self.background_apps(ui);
+        self.resource_actions(ui);
         design::row(
             ui,
             "Очистка RAM при нехватке памяти",
@@ -1740,6 +1771,94 @@ impl App {
                         ui.weak("Очистка ещё не выполнялась в этом сеансе.");
                     }
                     None => {}
+                }
+            },
+        );
+    }
+
+    fn resource_actions(&mut self, ui: &mut Ui) {
+        use boost_session::Command;
+        design::row(
+            ui,
+            "Закрытие приложений и остановка служб",
+            "",
+            false,
+            |ui| {
+                let Some(status) = &self.boost_status else {
+                    return;
+                };
+                let editable = !status.running && self.started.is_none() && !self.inventory_pending;
+                ui.label("Закрывать выбранные приложения штатно при запуске распознанной игры");
+                ui.weak("Windows закрывает только приложения, которые поддерживают штатный повторный запуск. После игры FrameCore запрашивает их повторное открытие. Добавляйте приложения, которые готовы закрыть, и сохраняйте незавершённую работу заранее.");
+                match &status.closing {
+                    Ok(apps) => {
+                        ui.add_enabled(
+                            editable,
+                            TextEdit::singleline(&mut self.closing_exe)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(r"C:\Apps\Tool.exe"),
+                        );
+                        if ui
+                            .add_enabled(
+                                editable && !self.closing_exe.trim().is_empty(),
+                                egui::Button::new("Разрешить закрытие этого приложения"),
+                            )
+                            .clicked()
+                        {
+                            let _ = self
+                                .booster
+                                .input
+                                .send(Command::AddClosingApp(self.closing_exe.clone()));
+                        }
+                        for path in &apps.paths {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(editable, egui::Button::new("Убрать"))
+                                    .clicked()
+                                {
+                                    let _ = self
+                                        .booster
+                                        .input
+                                        .send(Command::RemoveClosingApp(path.clone()));
+                                }
+                                ui.add(Label::new(path.display().to_string()).wrap());
+                            });
+                        }
+                        for notice in &apps.notices {
+                            ui.weak(notice);
+                        }
+                    }
+                    Err(error) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                }
+                ui.separator();
+                match &status.search {
+                    Ok(search) => {
+                        let mut enabled = search.enabled;
+                        if ui
+                            .add_enabled(
+                                editable,
+                                egui::Checkbox::new(
+                                    &mut enabled,
+                                    "Приостанавливать индексацию Windows Search",
+                                ),
+                            )
+                            .changed()
+                        {
+                            let _ = self
+                                .booster
+                                .input
+                                .send(Command::PauseWindowsSearch(enabled));
+                        }
+                        ui.weak("Индекс временно перестанет обновляться. Если Windows откажет в доступе к службе, для этой функции понадобится запуск FrameCore от администратора.");
+                        if let Some(notice) = &search.notice {
+                            ui.weak(notice);
+                        }
+                    }
+                    Err(error) => {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
                 }
             },
         );

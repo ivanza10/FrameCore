@@ -78,6 +78,94 @@ pub struct BackgroundPriority {
 }
 
 impl BackgroundPriority {
+    pub fn validate_close_path(&self, text: &str, games: &[PathBuf]) -> io::Result<PathBuf> {
+        let path = catalog::exe_path(text)
+            .ok_or_else(|| io::Error::other("Укажите существующий файл .exe приложения."))?
+            .canonicalize()?;
+        if self.protected(&path, games) || path.file_name().is_none_or(protected_close_name) {
+            return Err(io::Error::other("Этот процесс защищён от закрытия."));
+        }
+        Ok(path)
+    }
+
+    pub fn close_targets(
+        &self,
+        paths: &[PathBuf],
+        games: &[PathBuf],
+    ) -> io::Result<Vec<crate::background_actions::CloseTarget>> {
+        let foreground = window_pid(unsafe { GetForegroundWindow() });
+        let shell = window_pid(unsafe { GetShellWindow() });
+        if foreground == 0 || shell == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buffer = vec![0_u16; 32_768];
+        let (shell_path, _) = identity(shell, &mut buffer)?;
+        if !shell_path.starts_with(&self.windows_dir)
+            || !shell_path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+        {
+            return Ok(Vec::new());
+        }
+        let processes: BTreeMap<_, _> = watch::process_entries()?
+            .into_iter()
+            .map(|entry| (entry.pid, entry))
+            .collect();
+        let mut focused = BTreeSet::new();
+        let mut pid = foreground;
+        while pid != 0 && pid != shell && focused.insert(pid) {
+            pid = processes.get(&pid).map_or(0, |entry| entry.parent);
+        }
+        Ok(processes
+            .values()
+            .filter_map(|entry| {
+                if focused.contains(&entry.pid)
+                    || protected_close_name(&entry.filename)
+                    || !paths.iter().any(|path| {
+                        path.file_name()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&entry.filename))
+                    })
+                {
+                    return None;
+                }
+                let mut session = 0;
+                if unsafe { ProcessIdToSessionId(entry.pid, &mut session) } == 0
+                    || session != self.desktop_session
+                {
+                    return None;
+                }
+                let process = open(entry.pid, 0).ok()?;
+                let handle = process.as_raw_handle();
+                let mut critical = 0;
+                if unsafe { IsProcessCritical(handle, &mut critical) } == 0 || critical != 0 {
+                    return None;
+                }
+                let (path, created) = watch::identity_from_handle(handle, &mut buffer).ok()?;
+                if !paths.contains(&path)
+                    || self.protected(&path, games)
+                    || path.file_name().is_none_or(protected_close_name)
+                    || !trusted_ancestry(
+                        entry.parent,
+                        created,
+                        shell,
+                        &processes,
+                        None,
+                        &mut buffer,
+                    )
+                {
+                    return None;
+                }
+                Some(crate::background_actions::CloseTarget {
+                    pid: entry.pid,
+                    created,
+                    path,
+                    session,
+                })
+            })
+            .take(12)
+            .collect())
+    }
+
     pub fn open() -> io::Result<Self> {
         let dir = catalog::data_dir()?;
         fs::create_dir_all(&dir)?;
@@ -574,6 +662,29 @@ fn browser_name(name: &std::ffi::OsStr) -> bool {
         .any(|browser| name.eq_ignore_ascii_case(browser.filename()))
 }
 
+fn protected_close_name(name: &std::ffi::OsStr) -> bool {
+    protected_name(name)
+        || [
+            "upc.exe",
+            "ubisoftconnect.exe",
+            "uplay.exe",
+            "eadesktop.exe",
+            "eabackgroundservice.exe",
+            "galaxyclient.exe",
+            "rockstarlauncher.exe",
+            "socialclubhelper.exe",
+            "playgtav.exe",
+            "gamingservices.exe",
+            "xboxpcapp.exe",
+            "teams.exe",
+            "ms-teams.exe",
+            "mumble.exe",
+            "obs32.exe",
+        ]
+        .iter()
+        .any(|blocked| name.eq_ignore_ascii_case(blocked))
+}
+
 fn protected_location(path: &Path, windows_dir: &Path, games: &[PathBuf]) -> bool {
     path.starts_with(windows_dir) || games.iter().any(|game| path.starts_with(game))
 }
@@ -760,7 +871,7 @@ fn priority(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<u32> {
     }
 }
 
-fn load<T: Default + DeserializeOwned>(path: &Path) -> io::Result<T> {
+pub(crate) fn load<T: Default + DeserializeOwned>(path: &Path) -> io::Result<T> {
     match File::open(path) {
         Ok(file) => Ok(serde_json::from_reader(file)?),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
@@ -768,7 +879,7 @@ fn load<T: Default + DeserializeOwned>(path: &Path) -> io::Result<T> {
     }
 }
 
-fn store<T: Serialize>(dir: &Path, name: &str, contents: &T) -> io::Result<()> {
+pub(crate) fn store<T: Serialize>(dir: &Path, name: &str, contents: &T) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(file.as_file_mut(), contents)?;
     file.as_file().sync_all()?;

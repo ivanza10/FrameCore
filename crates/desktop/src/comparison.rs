@@ -122,6 +122,10 @@ pub struct FrameCoreActions {
     pub sync_profile: bool,
     #[serde(default)]
     pub memory_priority: bool,
+    #[serde(default)]
+    pub closing_apps: Vec<PathBuf>,
+    #[serde(default)]
+    pub pause_windows_search: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -445,6 +449,8 @@ mod tests {
                         efficiency: false,
                         sync_profile: false,
                         memory_priority: false,
+                        closing_apps: Vec::new(),
+                        pause_windows_search: false,
                     }),
                     lowered_at_start: 0,
                     trim_available_bytes: None,
@@ -474,6 +480,8 @@ mod tests {
                     efficiency: false,
                     sync_profile: false,
                     memory_priority: false,
+                    closing_apps: Vec::new(),
+                    pause_windows_search: false,
                 })
                 .is_err()
         );
