@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io,
     mem::size_of,
@@ -193,6 +193,31 @@ pub fn process_entries() -> io::Result<Vec<ProcessEntry>> {
     Ok(processes)
 }
 
+pub fn visible_window_processes() -> io::Result<BTreeSet<u32>> {
+    unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> i32 {
+        if unsafe { IsWindowVisible(window) } != 0 {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(window, &mut pid) };
+            if pid != 0 {
+                // EnumWindows invokes the callback synchronously.
+                unsafe { &mut *(data as *mut BTreeSet<u32>) }.insert(pid);
+            }
+        }
+        1
+    }
+    let mut processes = BTreeSet::new();
+    if unsafe {
+        EnumWindows(
+            Some(collect),
+            (&mut processes as *mut BTreeSet<u32>) as LPARAM,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(processes)
+}
+
 pub fn open_windows() -> io::Result<Vec<Session>> {
     unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> i32 {
         // EnumWindows calls back synchronously on the calling thread.
@@ -262,6 +287,12 @@ pub fn identity_from_handle(process: HANDLE, buffer: &mut [u16]) -> io::Result<(
     if unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    let (started, _) = process_cpu_time(process)?;
+    let path = PathBuf::from(OsString::from_wide(&buffer[..length as usize]));
+    Ok((path.canonicalize()?, started))
+}
+
+pub fn process_cpu_time(process: HANDLE) -> io::Result<(u64, u64)> {
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
     let mut kernel = FILETIME::default();
@@ -270,9 +301,9 @@ pub fn identity_from_handle(process: HANDLE, buffer: &mut [u16]) -> io::Result<(
     if unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let path = PathBuf::from(OsString::from_wide(&buffer[..length as usize]));
-    let started = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    Ok((path.canonicalize()?, started))
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    Ok((ticks(created), ticks(kernel).saturating_add(ticks(user))))
 }
 
 #[cfg(test)]

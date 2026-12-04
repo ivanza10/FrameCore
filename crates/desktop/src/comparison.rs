@@ -126,6 +126,8 @@ pub struct FrameCoreActions {
     pub closing_apps: Vec<PathBuf>,
     #[serde(default)]
     pub pause_windows_search: bool,
+    #[serde(default)]
+    pub adaptive_background: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -451,6 +453,7 @@ mod tests {
                         memory_priority: false,
                         closing_apps: Vec::new(),
                         pause_windows_search: false,
+                        adaptive_background: false,
                     }),
                     lowered_at_start: 0,
                     trim_available_bytes: None,
@@ -482,6 +485,7 @@ mod tests {
                     memory_priority: false,
                     closing_apps: Vec::new(),
                     pause_windows_search: false,
+                    adaptive_background: false,
                 })
                 .is_err()
         );

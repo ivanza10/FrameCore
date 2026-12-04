@@ -68,6 +68,7 @@ pub struct SessionReport {
     pub standby: bool,
     pub closed_apps: Vec<String>,
     pub search_stopped: bool,
+    pub adaptive_apps: std::collections::BTreeSet<String>,
 }
 
 pub enum Command {
@@ -80,6 +81,7 @@ pub enum Command {
     SetBrowsers(bool),
     SetEfficiency(bool),
     SetMemoryPriority(bool),
+    SetAdaptiveBackground(bool),
     AddClosingApp(String),
     RemoveClosingApp(PathBuf),
     PauseWindowsSearch(bool),
@@ -248,6 +250,12 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
                     session.configure_priority(|priority| priority.set_memory_priority(enabled));
                 }
             }
+            Ok(Command::SetAdaptiveBackground(enabled)) => {
+                if enabled && session.active.is_none() {
+                    session.suppressed = false;
+                }
+                session.configure_priority(|priority| priority.set_adaptive(enabled));
+            }
             Ok(Command::AddClosingApp(path)) => session.add_closing_app(&path),
             Ok(Command::RemoveClosingApp(path)) => {
                 if session.active.is_none()
@@ -303,6 +311,12 @@ impl Session {
                 report.eco_processes = report.eco_processes.max(background.efficient_processes);
                 report.memory_processes =
                     report.memory_processes.max(background.low_memory_processes);
+                report
+                    .adaptive_apps
+                    .extend(background.adaptive_paths.iter().filter_map(|path| {
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    }));
             }
         }
         let pending = self.device.as_ref().is_ok_and(Booster::pending);
@@ -649,11 +663,12 @@ impl Session {
     }
 
     fn refresh_priority(&mut self) {
+        let game_in_front = self.foreground_game();
         if self.active.is_some()
             && self.detection_lost_at.is_none()
             && let (Ok(priority), Some(games)) = (&mut self.priority, &self.game_paths)
         {
-            priority.refresh(games);
+            priority.refresh(games, game_in_front);
         }
     }
 

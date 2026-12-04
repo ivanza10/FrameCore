@@ -36,3 +36,5 @@ Chrome, Яндекс Браузер, Edge, Firefox и Brave упомянуты �
 В 0.6.18 штатным закрытием и повторным запуском приложений управляет встроенный Windows Restart Manager, а состоянием Windows Search — диспетчер служб Windows. [Restart Manager](https://learn.microsoft.com/en-us/windows/win32/rstmgr/about-restart-manager) · [Управление службами](https://learn.microsoft.com/en-us/windows/win32/services/stopping-a-service)
 
 В 0.6.19 готовый профиль использует те же системные интерфейсы и проверяет привилегию текущего процесса для очистки RAM. Состав сторонних компонентов остался прежним.
+
+В 0.6.20 автоматический контроль фоновой нагрузки читает счётчики времени процесса Win32 GetProcessTimes. Состав сторонних компонентов остался прежним. [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes)

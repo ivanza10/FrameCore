@@ -1,7 +1,7 @@
 use crate::{
     catalog,
     priority_policy::{
-        Browser, EfficiencyTransition, SyncApp, efficiency_transition, protected_name,
+        Browser, CpuSample, EfficiencyTransition, SyncApp, efficiency_transition, protected_name,
         reaches_shell, restore_priority,
     },
     watch,
@@ -15,6 +15,7 @@ use std::{
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0},
@@ -42,6 +43,8 @@ struct Change {
     restore_efficiency: bool,
     #[serde(default)]
     restore_memory_priority: bool,
+    #[serde(default)]
+    adaptive: bool,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -56,6 +59,8 @@ pub struct Status {
     pub efficient_processes: usize,
     pub memory_priority: bool,
     pub low_memory_processes: usize,
+    pub adaptive_enabled: bool,
+    pub adaptive_paths: BTreeSet<PathBuf>,
     pub error: Option<String>,
 }
 
@@ -75,7 +80,13 @@ pub struct BackgroundPriority {
     error: Option<String>,
     windows_dir: PathBuf,
     desktop_session: u32,
+    adaptive_enabled: bool,
+    adaptive_tick: Option<(Instant, u32)>,
+    cpu_samples: BTreeMap<u32, CpuSample>,
 }
+
+const ADAPTIVE_INTERVAL: Duration = Duration::from_secs(6);
+const ADAPTIVE_LIMIT: usize = 4;
 
 impl BackgroundPriority {
     pub fn validate_close_path(&self, text: &str, games: &[PathBuf]) -> io::Result<PathBuf> {
@@ -150,6 +161,7 @@ impl BackgroundPriority {
                         shell,
                         &processes,
                         None,
+                        None,
                         &mut buffer,
                     )
                 {
@@ -214,6 +226,9 @@ impl BackgroundPriority {
             error: None,
             windows_dir,
             desktop_session,
+            adaptive_enabled: false,
+            adaptive_tick: None,
+            cpu_samples: BTreeMap::new(),
         };
         priority.restore_all();
         priority.paths = load(&priority.dir.join("background-apps.json"))?;
@@ -222,11 +237,13 @@ impl BackgroundPriority {
         priority.browsers = load(&priority.dir.join("background-browsers.json"))?;
         priority.efficiency = load(&priority.dir.join("background-efficiency.json"))?;
         priority.memory_priority = load(&priority.dir.join("background-memory-priority.json"))?;
+        priority.adaptive_enabled = load(&priority.dir.join("background-adaptive.json"))?;
         Ok(priority)
     }
 
     pub fn has_rules(&self) -> bool {
         self.sync_profile == Some(true)
+            || self.adaptive_enabled
             || !self.paths.is_empty()
             || !self.sync_apps.is_empty()
             || !self.browsers.is_empty()
@@ -247,6 +264,13 @@ impl BackgroundPriority {
             efficient_processes: self.efficient.len(),
             memory_priority: self.memory_priority,
             low_memory_processes: self.lower_memory.len(),
+            adaptive_enabled: self.adaptive_enabled,
+            adaptive_paths: self
+                .changes
+                .iter()
+                .filter(|change| change.adaptive)
+                .map(|change| change.path.clone())
+                .collect(),
             lowered_paths: self
                 .changes
                 .iter()
@@ -264,6 +288,25 @@ impl BackgroundPriority {
             }
             Err(error) => self.error = Some(error.to_string()),
         }
+    }
+
+    pub fn set_adaptive(&mut self, enabled: bool) {
+        match store(&self.dir, "background-adaptive.json", &enabled) {
+            Ok(()) => {
+                self.adaptive_enabled = enabled;
+                self.error = None;
+                if !enabled {
+                    self.reset_adaptive();
+                }
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn reset_adaptive(&mut self) {
+        self.adaptive_tick = None;
+        self.cpu_samples.clear();
+        self.restore_where(|change| change.adaptive);
     }
 
     pub fn set_sync_profile(&mut self, enabled: bool) {
@@ -360,13 +403,13 @@ impl BackgroundPriority {
     }
 
     fn restore_revoked(&mut self) {
-        let paths: BTreeSet<_> = self
+        let revoked: BTreeSet<_> = self
             .changes
             .iter()
-            .filter(|change| !self.allowed(&change.path))
-            .map(|change| change.path.clone())
+            .filter(|change| !change.adaptive && !self.allowed(&change.path))
+            .map(|change| change.pid)
             .collect();
-        self.restore_where(|change| paths.contains(&change.path));
+        self.restore_where(|change| revoked.contains(&change.pid));
     }
 
     fn allowed(&self, path: &Path) -> bool {
@@ -400,18 +443,18 @@ impl BackgroundPriority {
             || path.file_name().is_none_or(protected_name)
     }
 
-    pub fn refresh(&mut self, games: &[PathBuf]) {
+    pub fn refresh(&mut self, games: &[PathBuf], game_in_front: Option<u32>) {
         self.restore_revoked();
         if !self.has_rules() {
             return;
         }
-        if let Err(error) = self.refresh_inner(games) {
+        if let Err(error) = self.refresh_inner(games, game_in_front) {
             self.error = Some(format!("Фоновый приоритет: {error}"));
             self.restore_all();
         }
     }
 
-    fn refresh_inner(&mut self, games: &[PathBuf]) -> io::Result<()> {
+    fn refresh_inner(&mut self, games: &[PathBuf], game_in_front: Option<u32>) -> io::Result<()> {
         let foreground = window_pid(unsafe { GetForegroundWindow() });
         let shell = window_pid(unsafe { GetShellWindow() });
         let processes: BTreeMap<_, _> = watch::process_entries()?
@@ -469,7 +512,96 @@ impl BackgroundPriority {
             {
                 continue;
             }
-            if let Err(error) = self.lower(entry, &processes, shell, games, &mut buffer) {
+            if let Err(error) = self.lower(entry, &processes, shell, games, &mut buffer, None) {
+                self.error = Some(format!("{}: {error}", entry.filename.to_string_lossy()));
+            }
+        }
+        if self.adaptive_enabled && game_in_front == Some(foreground) {
+            if let Err(error) =
+                self.refresh_adaptive(&processes, shell, games, &mut buffer, foreground)
+            {
+                self.reset_adaptive();
+                self.error = Some(format!("Автоматический контроль фона: {error}"));
+            }
+        } else if self.adaptive_tick.is_some() || self.changes.iter().any(|change| change.adaptive)
+        {
+            self.reset_adaptive();
+        }
+        Ok(())
+    }
+
+    fn refresh_adaptive(
+        &mut self,
+        processes: &BTreeMap<u32, watch::ProcessEntry>,
+        shell: u32,
+        games: &[PathBuf],
+        buffer: &mut [u16],
+        game: u32,
+    ) -> io::Result<()> {
+        let now = Instant::now();
+        let elapsed = match self.adaptive_tick {
+            Some((last, previous_game)) if previous_game == game => now.duration_since(last),
+            _ => {
+                self.reset_adaptive();
+                Duration::ZERO
+            }
+        };
+        if !elapsed.is_zero() && elapsed < ADAPTIVE_INTERVAL {
+            return Ok(());
+        }
+        self.adaptive_tick = Some((now, game));
+        let windows = watch::visible_window_processes()?;
+        self.restore_where(|change| change.adaptive && windows.contains(&change.pid));
+        let previous = std::mem::take(&mut self.cpu_samples);
+        let mut candidates = Vec::new();
+        for entry in processes.values() {
+            if entry.pid == game
+                || entry.pid == shell
+                || protected_close_name(&entry.filename)
+                || windows.contains(&entry.pid)
+                || self.changes.iter().any(|change| change.pid == entry.pid)
+            {
+                continue;
+            }
+            let mut session = 0;
+            if unsafe { ProcessIdToSessionId(entry.pid, &mut session) } == 0
+                || session != self.desktop_session
+            {
+                continue;
+            }
+            let Ok(handle) = open(entry.pid, 0) else {
+                continue;
+            };
+            let Ok((created, cpu_ticks)) = watch::process_cpu_time(handle.as_raw_handle()) else {
+                continue;
+            };
+            let (sample, delta) = CpuSample::update(
+                previous.get(&entry.pid).copied(),
+                created,
+                cpu_ticks,
+                elapsed.as_nanos() / 100,
+            );
+            self.cpu_samples.insert(entry.pid, sample);
+            if sample.busy_intervals >= 2 {
+                candidates.push((delta, entry.pid, created));
+            }
+        }
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, pid, created) in candidates {
+            if self.changes.iter().filter(|change| change.adaptive).count() >= ADAPTIVE_LIMIT {
+                break;
+            }
+            // An individual process can exit or decline access between sample and action.
+            if let Some(entry) = processes.get(&pid)
+                && let Err(error) = self.lower(
+                    entry,
+                    processes,
+                    shell,
+                    games,
+                    buffer,
+                    Some((game, created)),
+                )
+            {
                 self.error = Some(format!("{}: {error}", entry.filename.to_string_lossy()));
             }
         }
@@ -483,6 +615,7 @@ impl BackgroundPriority {
         shell: u32,
         games: &[PathBuf],
         buffer: &mut [u16],
+        adaptive: Option<(u32, u64)>,
     ) -> io::Result<()> {
         let pid = entry.pid;
         let mut session = 0;
@@ -491,11 +624,29 @@ impl BackgroundPriority {
         {
             return Ok(());
         }
-        let process = open(pid, PROCESS_SET_INFORMATION)?;
+        let process = match open(pid, PROCESS_SET_INFORMATION) {
+            Ok(process) => process,
+            Err(_) if adaptive.is_some() => return Ok(()),
+            Err(error) => return Err(error),
+        };
         let handle = process.as_raw_handle();
-        let (path, created) = watch::identity_from_handle(handle, buffer)?;
+        let (path, created) = match watch::identity_from_handle(handle, buffer) {
+            Ok(identity) => identity,
+            Err(_) if adaptive.is_some() => return Ok(()),
+            Err(error) => return Err(error),
+        };
         let browser = self.browser_allowed(&path);
-        if !self.allowed(&path)
+        let allowed = if let Some((_, sampled_created)) = adaptive {
+            sampled_created == created
+                && !browser
+                && path
+                    .file_name()
+                    .is_some_and(|name| !protected_close_name(name))
+                && self.install_roots.iter().any(|root| path.starts_with(root))
+        } else {
+            self.allowed(&path)
+        };
+        if !allowed
             || protected_location(&path, &self.windows_dir, games)
             || (!browser && path.file_name().is_none_or(protected_name))
             || !trusted_ancestry(
@@ -504,6 +655,9 @@ impl BackgroundPriority {
                 shell,
                 processes,
                 browser.then_some(path.as_path()),
+                adaptive
+                    .is_some()
+                    .then_some((self.windows_dir.as_path(), games)),
                 buffer,
             )
         {
@@ -520,11 +674,13 @@ impl BackgroundPriority {
         let known_sync = SyncApp::ALL
             .into_iter()
             .any(|app| self.sync_installation(&path, app));
-        let use_efficiency = self.efficiency || self.sync_profile == Some(true) && known_sync;
+        let use_efficiency = adaptive.is_none()
+            && (self.efficiency || self.sync_profile == Some(true) && known_sync);
         let restore_efficiency = use_efficiency
             && !browser
             && power_transition(handle).is_ok_and(|mode| mode == Some(EfficiencyTransition::Apply));
-        let restore_memory_priority = self.memory_priority
+        let restore_memory_priority = adaptive.is_none()
+            && self.memory_priority
             && known_sync
             && !browser
             && process_memory_priority(handle)
@@ -536,6 +692,7 @@ impl BackgroundPriority {
             path,
             restore_efficiency,
             restore_memory_priority,
+            adaptive: adaptive.is_some(),
         });
         self.commit_changes(entries)?;
         let result = (|| {
@@ -543,6 +700,7 @@ impl BackgroundPriority {
             if priority(handle)? != NORMAL_PRIORITY_CLASS
                 || foreground == 0
                 || foreground == pid
+                || adaptive.is_some_and(|(game, _)| foreground != game)
                 || (browser
                     && processes
                         .get(&foreground)
@@ -595,6 +753,8 @@ impl BackgroundPriority {
     }
 
     pub fn restore_all(&mut self) {
+        self.adaptive_tick = None;
+        self.cpu_samples.clear();
         self.restore_where(|_| true);
     }
 
@@ -645,6 +805,7 @@ fn trusted_ancestry(
     shell: u32,
     processes: &BTreeMap<u32, watch::ProcessEntry>,
     permitted_browser: Option<&Path>,
+    adaptive_roots: Option<(&Path, &[PathBuf])>,
     buffer: &mut [u16],
 ) -> bool {
     reaches_shell(parent, child_time, shell, |pid| {
@@ -652,6 +813,10 @@ fn trusted_ancestry(
         let (path, created) = identity(pid, buffer).ok()?;
         let protected = permitted_browser != Some(path.as_path())
             && (protected_name(&entry.filename) || path.file_name().is_none_or(protected_name));
+        let protected = protected
+            || adaptive_roots.is_some_and(|(windows, games)| {
+                protected_close_name(&entry.filename) || protected_location(&path, windows, games)
+            });
         Some((entry.parent, created, protected))
     })
 }

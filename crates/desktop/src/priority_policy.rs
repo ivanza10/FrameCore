@@ -181,6 +181,37 @@ pub fn restore_priority(current: u32, applied: u32, original: u32) -> Option<u32
     (current == applied).then_some(original)
 }
 
+#[derive(Clone, Copy)]
+pub struct CpuSample {
+    pub created: u64,
+    pub cpu_ticks: u64,
+    pub busy_intervals: u8,
+}
+
+impl CpuSample {
+    pub fn update(
+        previous: Option<Self>,
+        created: u64,
+        cpu_ticks: u64,
+        wall_ticks: u128,
+    ) -> (Self, u64) {
+        let mut sample = Self {
+            created,
+            cpu_ticks,
+            busy_intervals: 0,
+        };
+        if let Some(previous) = previous.filter(|previous| previous.created == created)
+            && let Some(delta) = cpu_ticks.checked_sub(previous.cpu_ticks)
+            && wall_ticks != 0
+            && u128::from(delta) * 4 >= wall_ticks
+        {
+            sample.busy_intervals = previous.busy_intervals.saturating_add(1);
+            return (sample, delta);
+        }
+        (sample, 0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EfficiencyTransition {
     Apply,
@@ -222,6 +253,21 @@ pub fn reaches_shell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_samples_require_sustained_cpu_load_from_the_same_process() {
+        let (initial, _) = CpuSample::update(None, 20, 1_000, 400);
+        let (spike, _) = CpuSample::update(Some(initial), 20, 1_100, 400);
+        assert_eq!(spike.busy_intervals, 1);
+        let (sustained, delta) = CpuSample::update(Some(spike), 20, 1_300, 400);
+        assert_eq!((sustained.busy_intervals, delta), (2, 200));
+        let (quiet, _) = CpuSample::update(Some(sustained), 20, 1_399, 400);
+        let (reused, _) = CpuSample::update(Some(sustained), 22, 2_000, 400);
+        let (reset_counter, _) = CpuSample::update(Some(sustained), 20, 100, 400);
+        assert_eq!(quiet.busy_intervals, 0);
+        assert_eq!(reused.busy_intervals, 0);
+        assert_eq!(reset_counter.busy_intervals, 0);
+    }
 
     #[test]
     fn efficiency_respects_explicit_and_concurrent_settings() {

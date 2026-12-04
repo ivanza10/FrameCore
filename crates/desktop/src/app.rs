@@ -69,7 +69,7 @@ pub fn run() -> eframe::Result {
             };
             tray_status.set(indicator);
         }
-        notify(Event::BoostStatus(status));
+        notify(Event::BoostStatus(Box::new(status)));
     });
     let boost_input = booster.input.clone();
     let (watch_targets, targets) = mpsc::channel();
@@ -198,7 +198,7 @@ enum Event {
     Tray(tray::Action),
     Inventory(catalog::Inventory),
     Sessions(watch::State),
-    BoostStatus(boost_session::Status),
+    BoostStatus(Box<boost_session::Status>),
     MemorySnapshot(bool, Result<memory_check::Snapshot, String>),
     OwnMemoryTrim(Result<memory_check::OwnTrim, String>),
     OpenWindows(Result<Vec<watch::Session>, String>),
@@ -615,6 +615,10 @@ impl App {
                     .as_ref()
                     .map_or_else(|_| Vec::new(), |apps| apps.paths.clone()),
                 pause_windows_search: status.search.as_ref().is_ok_and(|search| search.enabled),
+                adaptive_background: status
+                    .background
+                    .as_ref()
+                    .is_ok_and(|background| background.adaptive_enabled),
                 background_paths: status
                     .background
                     .as_ref()
@@ -1687,6 +1691,14 @@ impl App {
                                         report.closed_apps.join(", ")
                                     ));
                                 }
+                                if !report.adaptive_apps.is_empty() {
+                                    let names: Vec<_> =
+                                        report.adaptive_apps.iter().map(String::as_str).collect();
+                                    ui.label(format!(
+                                        "Замедлялись автоматически: {}",
+                                        names.join(", ")
+                                    ));
+                                }
                                 if report.search_stopped {
                                     ui.label("Индексация Windows Search приостанавливалась.");
                                 }
@@ -1725,6 +1737,36 @@ impl App {
         }
         ui.add_space(18.0);
 
+        if let Some(background) = self
+            .boost_status
+            .as_ref()
+            .and_then(|status| status.background.as_ref().ok())
+        {
+            let mut enabled = background.adaptive_enabled;
+            if ui
+                .add_enabled(
+                    self.started.is_none() && !comparison_hold,
+                    egui::Checkbox::new(&mut enabled, "Умный контроль фоновой нагрузки"),
+                )
+                .changed()
+            {
+                let _ = self
+                    .booster
+                    .input
+                    .send(Command::SetAdaptiveBackground(enabled));
+            }
+            ui.weak("Во время игры измеряет, какие фоновые процессы долго нагружают процессор, и временно снижает их приоритет.");
+            ui.weak("Замеры используются только для принятия решения и не сохраняются.");
+            if !background.adaptive_paths.is_empty() {
+                let names: Vec<_> = background
+                    .adaptive_paths
+                    .iter()
+                    .filter_map(|path| path.file_name())
+                    .map(|name| name.to_string_lossy())
+                    .collect();
+                ui.label(format!("Замедлены автоматически: {}", names.join(", ")));
+            }
+        }
         self.resource_actions(ui);
         design::row(
             ui,
@@ -2606,7 +2648,7 @@ impl eframe::App for App {
                     if self.started.is_some() && (self.recorded_boost != mode || power_changed) {
                         self.recorded_boost = RecordedBoost::Mixed;
                     }
-                    self.boost_status = Some(status);
+                    self.boost_status = Some(*status);
                 }
                 Event::MemorySnapshot(before, result) => {
                     self.memory_pending = false;
