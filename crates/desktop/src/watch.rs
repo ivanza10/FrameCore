@@ -30,6 +30,7 @@ use windows_sys::Win32::{
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
+#[derive(Clone)]
 pub struct Target {
     name: String,
     executable: PathBuf,
@@ -59,30 +60,27 @@ pub struct Session {
 pub type State = (usize, Result<Vec<Session>, String>);
 
 pub fn watch(targets: Receiver<Vec<Target>>, mut report: impl FnMut(State)) {
-    let Ok(mut active) = targets.recv() else {
+    let Ok(initial) = targets.recv() else {
         return;
     };
+    let mut active = GameTargets::new(initial);
     let mut previous = None;
     loop {
-        let result = if active.is_empty() {
-            Ok(Vec::new())
-        } else {
-            running(&active).map_err(|err| err.to_string())
-        };
-        let state = (active.len(), result);
+        let state = (
+            active.count,
+            active.running().map_err(|err| err.to_string()),
+        );
         if previous.as_ref() != Some(&state) {
             report(state.clone());
             previous = Some(state);
         }
-        if active.is_empty() {
-            let Ok(updated) = targets.recv() else {
-                break;
-            };
-            active = updated;
-            continue;
-        }
-        match targets.recv_timeout(POLL_INTERVAL) {
-            Ok(updated) => active = updated,
+        let updated = if active.by_name.is_empty() {
+            targets.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            targets.recv_timeout(POLL_INTERVAL)
+        };
+        match updated {
+            Ok(updated) => active.replace(updated),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -90,32 +88,69 @@ pub fn watch(targets: Receiver<Vec<Target>>, mut report: impl FnMut(State)) {
 }
 
 pub fn running(targets: &[Target]) -> io::Result<Vec<Session>> {
-    let mut by_name = BTreeMap::<OsString, Vec<&Target>>::new();
-    for target in targets {
-        if let Some(name) = target.executable.file_name() {
-            by_name
-                .entry(name.to_ascii_lowercase())
-                .or_default()
-                .push(target);
+    GameTargets::new(targets.to_vec()).running()
+}
+
+struct GameTargets {
+    count: usize,
+    by_name: BTreeMap<OsString, Vec<Target>>,
+    path_buffer: Vec<u16>,
+}
+
+impl GameTargets {
+    fn new(targets: Vec<Target>) -> Self {
+        let mut active = Self {
+            count: 0,
+            by_name: BTreeMap::new(),
+            path_buffer: Vec::new(),
+        };
+        active.replace(targets);
+        active
+    }
+
+    fn replace(&mut self, targets: Vec<Target>) {
+        self.count = targets.len();
+        self.by_name.clear();
+        for target in targets {
+            if let Some(name) = target.executable.file_name() {
+                self.by_name
+                    .entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .push(target);
+            }
+        }
+        if self.by_name.is_empty() {
+            self.path_buffer = Vec::new();
         }
     }
-    let mut found = Vec::new();
-    let mut path_buffer = vec![0u16; 32_768];
-    for entry in process_entries()? {
-        if let Some(candidates) = by_name.get(&entry.filename)
-            && let Some((actual, started)) = process_identity(entry.pid, &mut path_buffer)
-            && let Some(target) = candidates.iter().find(|target| target.executable == actual)
-        {
-            found.push(Session {
-                name: target.name.clone(),
-                pid: entry.pid,
-                executable: actual,
-                started,
-            });
+
+    fn running(&mut self) -> io::Result<Vec<Session>> {
+        let mut found = Vec::new();
+        if self.by_name.is_empty() {
+            return Ok(found);
         }
+        for entry in process_entries()? {
+            if let Some(candidates) = self.by_name.get(&entry.filename) {
+                self.path_buffer.resize(32_768, 0);
+                if let Some((actual, started)) = process_identity(entry.pid, &mut self.path_buffer)
+                    && let Some(target) =
+                        candidates.iter().find(|target| target.executable == actual)
+                {
+                    found.push(Session {
+                        name: target.name.clone(),
+                        pid: entry.pid,
+                        executable: actual,
+                        started,
+                    });
+                }
+            }
+        }
+        found.sort_unstable();
+        if found.is_empty() {
+            self.path_buffer = Vec::new();
+        }
+        Ok(found)
     }
-    found.sort_unstable();
-    Ok(found)
 }
 
 pub struct ProcessEntry {

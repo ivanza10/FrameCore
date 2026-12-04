@@ -1,6 +1,6 @@
 use crate::{
-    background, boost_session, booster, capture, catalog, comparison, design, hardware,
-    memory_check, tray, update, watch,
+    background, boost_session, capture, catalog, comparison, design, hardware, memory_check, tray,
+    update, watch,
 };
 use eframe::egui::{
     self, ComboBox, Context, Frame, Label, RichText, ScrollArea, Stroke, TextEdit, Ui,
@@ -202,8 +202,7 @@ enum Event {
     MemorySnapshot(bool, Result<memory_check::Snapshot, String>),
     OwnMemoryTrim(Result<memory_check::OwnTrim, String>),
     OpenWindows(Result<Vec<watch::Session>, String>),
-    Hardware(u64, Result<hardware::Hardware, String>),
-    Usage(u64, hardware::Usage),
+    SystemSnapshot(u64, Result<(hardware::Hardware, hardware::Usage), String>),
     Benchmark(Result<capture::Benchmark, String>),
     Update(update::Status),
 }
@@ -284,10 +283,8 @@ struct App {
     startup_events: VecDeque<Event>,
     events: Receiver<Event>,
     sender: Sender<Event>,
-    sample: Option<Sender<()>>,
     sampler_generation: u64,
     sample_pending: bool,
-    last_sample: Instant,
     inventory_pending: bool,
     inventory_error: Option<String>,
     folders: Vec<PathBuf>,
@@ -314,6 +311,7 @@ struct App {
     own_trim: Option<memory_check::OwnTrim>,
     baseline: Option<Baseline>,
     comparison: comparison::Journal,
+    comparison_loaded: bool,
     comparison_name: String,
     comparison_suite: comparison::Suite,
     comparison_status: Option<(String, bool)>,
@@ -353,23 +351,14 @@ impl App {
         } = background;
         let window_behavior = background::WindowBehavior::load();
         let window_behavior_error = window_behavior.as_ref().err().map(ToString::to_string);
-        let comparison = catalog::data_dir().and_then(|dir| comparison::Journal::load(&dir));
-        let comparison_status = comparison.as_ref().err().map(|error| {
-            (
-                format!("Не удалось открыть журнал сравнений: {error}"),
-                true,
-            )
-        });
         Self {
             page: Page::Booster,
             backdrop: design::Backdrop::default(),
             startup_events,
             events,
             sender,
-            sample: None,
             sampler_generation: 0,
             sample_pending: false,
-            last_sample: Instant::now(),
             inventory_pending: true,
             inventory_error: None,
             folders: Vec::new(),
@@ -395,10 +384,11 @@ impl App {
             memory_error: None,
             own_trim: None,
             baseline: None,
-            comparison: comparison.unwrap_or_default(),
+            comparison: comparison::Journal::default(),
+            comparison_loaded: false,
             comparison_name: format!("FrameCore и LeanFPS · {}", env!("CARGO_PKG_VERSION")),
             comparison_suite: comparison::Suite::Quick,
-            comparison_status,
+            comparison_status: None,
             series_run: None,
             recorded_boost: RecordedBoost::Unknown,
             games: Vec::new(),
@@ -436,52 +426,28 @@ impl App {
     }
 
     fn request_sample(&mut self, ctx: &Context) {
-        if self.sample_pending || matches!(self.hardware, Some(Err(_))) {
+        if self.sample_pending || self.started.is_some() || self.memory_pending {
             return;
         }
-        if self.sample.is_none() {
-            self.sampler_generation = self.sampler_generation.wrapping_add(1);
-        }
+        self.sampler_generation = self.sampler_generation.wrapping_add(1);
+        self.sample_pending = true;
         let generation = self.sampler_generation;
-        let sample = self.sample.get_or_insert_with(|| {
-            let (sample, requests) = mpsc::channel::<()>();
-            let (system_sender, system_ctx) = (self.sender.clone(), ctx.clone());
-            thread::spawn(move || {
-                let (mut scanner, hardware) = match hardware::Scanner::new() {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        post(
-                            &system_sender,
-                            &system_ctx,
-                            Event::Hardware(generation, Err(error)),
-                        );
-                        return;
-                    }
-                };
-                post(
-                    &system_sender,
-                    &system_ctx,
-                    Event::Hardware(generation, Ok(hardware)),
-                );
-                while requests.recv().is_ok() {
-                    post(
-                        &system_sender,
-                        &system_ctx,
-                        Event::Usage(generation, scanner.sample()),
-                    );
-                }
-            });
-            sample
+        let (sender, ctx) = (self.sender.clone(), ctx.clone());
+        thread::spawn(move || {
+            let snapshot = hardware::Scanner::new()
+                .map(|(mut scanner, hardware)| (hardware, scanner.sample()));
+            post(&sender, &ctx, Event::SystemSnapshot(generation, snapshot));
         });
-        self.sample_pending = sample.send(()).is_ok();
     }
 
-    fn release_sampler(&mut self) {
-        if self.sample.take().is_some() {
+    fn clear_snapshot(&mut self) {
+        if self.sample_pending {
+            // Discard a snapshot that finishes after leaving the screen.
+            self.sampler_generation = self.sampler_generation.wrapping_add(1);
             self.sample_pending = false;
-            self.hardware = None;
-            self.usage = None;
         }
+        self.hardware = None;
+        self.usage = None;
     }
 
     fn select(&mut self, index: usize) {
@@ -1063,15 +1029,6 @@ impl App {
         );
         design::row(
             ui,
-            "Сравнить с LeanFPS",
-            "Два прогона или полная серия",
-            false,
-            |ui| {
-                self.comparison_ui(ui);
-            },
-        );
-        design::row(
-            ui,
             "Дополнительные настройки игр и тестов",
             "",
             false,
@@ -1097,12 +1054,33 @@ impl App {
                         ui.weak("FPS и время кадра сохраняются в CSV. Показатели ПК сохраняются отдельно.");
                     },
                 );
+                design::row(
+                    ui,
+                    "Серии и эксперименты",
+                    "",
+                    false,
+                    |ui| {
+                        self.comparison_ui(ui);
+                    },
+                );
             },
         );
     }
 
     fn comparison_ui(&mut self, ui: &mut Ui) {
         use comparison::{Profile, Series, Suite};
+        if !self.comparison_loaded {
+            self.comparison_loaded = true;
+            match catalog::data_dir().and_then(|dir| comparison::Journal::load(&dir)) {
+                Ok(journal) => self.comparison = journal,
+                Err(error) => {
+                    self.comparison_status = Some((
+                        format!("Не удалось открыть журнал сравнений: {error}"),
+                        true,
+                    ));
+                }
+            }
+        }
         ui.add_enabled_ui(self.started.is_none(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 let before = self.comparison_suite;
@@ -1334,7 +1312,7 @@ impl App {
         self.memory_pending = true;
         self.memory_error = None;
         self.own_trim = None;
-        self.release_sampler();
+        self.clear_snapshot();
         let (sender, ctx) = (self.sender.clone(), ctx.clone());
         thread::spawn(move || {
             let result = memory_check::trim_own_working_set().map_err(|error| error.to_string());
@@ -1458,18 +1436,7 @@ impl App {
             .boost_status
             .as_ref()
             .is_some_and(|status| status.running);
-        let has_background = self.boost_status.as_ref().is_some_and(|status| {
-            status.auto_trim
-                || status.background.as_ref().is_ok_and(|rules| {
-                    !rules.paths.is_empty()
-                        || !rules.sync_apps.is_empty()
-                        || !rules.browsers.is_empty()
-                        || rules.sync_profile == Some(true)
-                })
-        });
         let restore = mode == Some(Mode::RestoreRequired);
-        let plan = booster::current_plan_name().unwrap_or_else(|_| "недоступна".into());
-        let preserve_cortex = crate::power_trial::is_razer_cortex_plan(&plan);
         let accent = ui.visuals().hyperlink_color;
         let muted = ui.visuals().weak_text_color();
         let warning = ui.visuals().warn_fg_color;
@@ -1477,9 +1444,6 @@ impl App {
             None => ("Проверяем состояние Booster…", muted, false),
             Some(Mode::Off | Mode::Waiting) if running => {
                 ("Сеанс ждёт выбранных фоновых задач", accent, false)
-            }
-            Some(Mode::Off | Mode::Waiting) if preserve_cortex => {
-                ("Схема Cortex остаётся активной", accent, false)
             }
             Some(Mode::Off) => ("Booster выключен", muted, false),
             Some(Mode::Waiting) => ("Ждёт запуска игры", accent, false),
@@ -1560,9 +1524,7 @@ impl App {
                     let manual = mode == Some(Mode::ActiveManual) || running && !automatic;
                     if ui
                         .add_enabled(
-                            self.started.is_none()
-                                && (manual
-                                    || enabled && !running && (!preserve_cortex || has_background)),
+                            self.started.is_none() && (manual || enabled && !running),
                             egui::Button::new(if manual {
                                 "Остановить ручной сеанс"
                             } else {
@@ -2238,6 +2200,21 @@ impl App {
         if let Some(Ok(hw)) = &self.hardware {
             ui.label(RichText::new(&hw.os).weak());
         }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !self.sample_pending && self.started.is_none() && !self.memory_pending,
+                    egui::Button::new("Снять показатели ПК"),
+                )
+                .clicked()
+            {
+                self.request_sample(ui.ctx());
+            }
+            if self.sample_pending {
+                ui.spinner();
+            }
+            ui.weak("Разовый снимок. Для записи во время игры откройте «Игры и FPS».");
+        });
         ui.add_space(16.0);
         if let (Some(Ok(hw)), Some(usage)) = (&self.hardware, &self.usage) {
             let used = usage.ram_total.saturating_sub(usage.ram_available);
@@ -2371,13 +2348,6 @@ impl App {
                 ui.visuals().error_fg_color,
                 format!("Данные Windows недоступны: {error}"),
             );
-        } else {
-            design::sheet(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Считываем данные Windows…");
-                });
-            });
         }
         design::row(
             ui,
@@ -2417,9 +2387,6 @@ impl App {
             ),
             |ui| self.updates(ui),
         );
-        if !matches!(self.hardware, Some(Err(_))) {
-            ui.ctx().request_repaint_after(hardware::SAMPLE_INTERVAL);
-        }
     }
 }
 
@@ -2502,19 +2469,19 @@ impl eframe::App for App {
                         }
                     }
                 }
-                Event::Hardware(generation, hardware) => {
-                    if self.sample.is_some() && self.sampler_generation == generation {
-                        if hardware.is_err() {
-                            self.sample_pending = false;
-                        }
-                        self.hardware = Some(hardware);
-                    }
-                }
-                Event::Usage(generation, usage) => {
-                    if self.sample.is_some() && self.sampler_generation == generation {
+                Event::SystemSnapshot(generation, snapshot) => {
+                    if self.sample_pending && self.sampler_generation == generation {
                         self.sample_pending = false;
-                        self.last_sample = Instant::now();
-                        self.usage = Some(usage);
+                        match snapshot {
+                            Ok((hardware, usage)) => {
+                                self.hardware = Some(Ok(hardware));
+                                self.usage = Some(usage);
+                            }
+                            Err(error) => {
+                                self.hardware = Some(Err(error));
+                                self.usage = None;
+                            }
+                        }
                     }
                 }
                 Event::Update(status) => {
@@ -2572,11 +2539,7 @@ impl eframe::App for App {
             self.exit_message = true;
         }
         if minimized || self.window_hidden || self.page != Page::System || self.started.is_some() {
-            self.release_sampler();
-        } else if !self.memory_pending
-            && (self.sample.is_none() || self.last_sample.elapsed() >= hardware::SAMPLE_INTERVAL)
-        {
-            self.request_sample(ctx);
+            self.clear_snapshot();
         }
     }
 
@@ -2593,7 +2556,7 @@ impl eframe::App for App {
                 if design::tab(ui, title, page == self.page, tab_width).clicked() {
                     self.page = page;
                     if page != Page::System {
-                        self.release_sampler();
+                        self.clear_snapshot();
                     }
                 }
             }

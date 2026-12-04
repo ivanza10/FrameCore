@@ -30,3 +30,5 @@ Chrome, Яндекс Браузер, Edge, Firefox и Brave упомянуты �
 В 0.6.15 используются системные API Windows для EcoQoS. Форматы локальных данных установок сопоставлены с PlayniteExtensions и LeanFPS. Исходники этих проектов не включались. [Windows EcoQoS](https://learn.microsoft.com/en-us/windows/win32/procthread/quality-of-service) · [PlayniteExtensions](https://github.com/JosefNemec/PlayniteExtensions) · [LeanFPS](https://github.com/Jamailar/leanfps)
 
 В 0.6.16 понижение приоритета памяти использует системный API Windows ProcessMemoryPriority. Поставка не включает дополнительные утилиты или очистители. [SetProcessInformation](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessinformation)
+
+В 0.6.17 сведения sysinfo и WMI снимаются по явной команде на вкладке «Система». LeanFPS остаётся исследовательским ориентиром. Его код и компоненты Razer Cortex в поставку не входят.

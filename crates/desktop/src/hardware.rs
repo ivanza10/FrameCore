@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::{mem::size_of, ptr, thread, time::Duration};
+use std::{mem::size_of, ptr, thread};
 use sysinfo::{Disks, Gpus, System};
 use windows_sys::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
@@ -193,5 +193,3 @@ fn displays() -> Vec<String> {
     }
     result
 }
-
-pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
