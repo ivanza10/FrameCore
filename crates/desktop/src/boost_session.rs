@@ -2,6 +2,7 @@ use crate::{
     booster::{Booster, ac_powered},
     catalog::data_dir,
     power_trial::{AutomaticAction, automatic_action},
+    priority::{self, BackgroundPriority},
     watch,
 };
 use std::{
@@ -36,12 +37,18 @@ impl Mode {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Status {
     pub automatic: bool,
+    pub running: bool,
+    pub power_active: bool,
+    pub background: Result<priority::Status, String>,
     pub mode: Mode,
     pub notice: Option<(String, bool)>,
 }
 
 pub enum Command {
     Sessions(watch::State),
+    GamePaths(Vec<PathBuf>),
+    AddBackground(String),
+    RemoveBackground(PathBuf),
     SetAutomatic(bool),
     StartManual,
     Stop,
@@ -84,6 +91,9 @@ enum Run {
 struct Session {
     device: Result<Booster, String>,
     active: Option<Run>,
+    power_active: bool,
+    priority: Result<BackgroundPriority, String>,
+    game_paths: Option<Vec<PathBuf>>,
     automatic: bool,
     suppressed: bool,
     games: Vec<watch::Session>,
@@ -101,6 +111,9 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
     let mut session = Session {
         device: Booster::open().map_err(|err| err.to_string()),
         active: None,
+        power_active: false,
+        priority: BackgroundPriority::open().map_err(|error| error.to_string()),
+        game_paths: None,
         automatic: setting.as_ref().copied().unwrap_or(false),
         suppressed: false,
         games: Vec::new(),
@@ -123,6 +136,12 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
         match message {
             Ok(Command::Exit) | Err(RecvTimeoutError::Disconnected) => return,
             Ok(Command::Sessions(state)) => session.update_games(state),
+            Ok(Command::GamePaths(paths)) => {
+                session.game_paths = Some(paths);
+                session.refresh_priority();
+            }
+            Ok(Command::AddBackground(path)) => session.add_background(&path),
+            Ok(Command::RemoveBackground(path)) => session.remove_background(&path),
             Ok(Command::SetAutomatic(enabled)) => session.set_automatic(enabled),
             Ok(Command::StartManual) => session.start_manual(),
             Ok(Command::Stop) => session.stop(),
@@ -133,26 +152,32 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
 
 impl Session {
     fn status(&self) -> Status {
-        let (mode, notice) = match &self.device {
-            Err(error) => (Mode::Unavailable, Some((error.clone(), true))),
-            Ok(device) => {
-                let mode = match &self.active {
-                    Some(Run::Automatic) => Mode::ActiveAutomatic,
-                    Some(Run::Manual { .. }) => Mode::ActiveManual,
-                    None if device.pending() => Mode::RestoreRequired,
-                    None if self.automatic && !self.suppressed => Mode::Waiting,
-                    None => Mode::Off,
-                };
-                (
-                    mode,
-                    device
-                        .notice()
-                        .map(|(text, error)| (text.to_owned(), error)),
-                )
-            }
+        let background = self
+            .priority
+            .as_ref()
+            .map(BackgroundPriority::status)
+            .map_err(Clone::clone);
+        let lowered = background.as_ref().is_ok_and(|status| status.lowered != 0);
+        let pending = self.device.as_ref().is_ok_and(Booster::pending);
+        let mode = match &self.active {
+            Some(Run::Automatic) if self.power_active || lowered => Mode::ActiveAutomatic,
+            Some(Run::Manual { .. }) if self.power_active || lowered => Mode::ActiveManual,
+            None if pending || lowered => Mode::RestoreRequired,
+            _ if self.device.is_err() && self.priority.is_err() => Mode::Unavailable,
+            _ if self.automatic && !self.suppressed => Mode::Waiting,
+            _ => Mode::Off,
+        };
+        let notice = match &self.device {
+            Err(error) => Some((error.clone(), true)),
+            Ok(device) => device
+                .notice()
+                .map(|(text, error)| (text.to_owned(), error)),
         };
         Status {
             automatic: self.automatic,
+            running: self.active.is_some(),
+            power_active: self.power_active,
+            background,
             mode,
             notice: self
                 .setting_error
@@ -191,7 +216,6 @@ impl Session {
         match state.1 {
             Ok(games) => {
                 self.detection_lost_at = None;
-                self.check_active();
                 self.games = games;
                 if self.games.is_empty() {
                     self.suppressed = false;
@@ -209,6 +233,9 @@ impl Session {
             }
             Err(_) => {
                 self.detection_lost_at.get_or_insert_with(Instant::now);
+                if let Ok(priority) = &mut self.priority {
+                    priority.restore_all();
+                }
                 self.check_active();
             }
         }
@@ -216,66 +243,130 @@ impl Session {
 
     fn reconcile(&mut self) {
         if matches!(self.active, Some(Run::Manual { .. })) {
+            self.refresh_priority();
             return;
         }
-        let Ok(device) = &mut self.device else { return };
         match automatic_action(
             self.automatic,
             self.active.is_some(),
             !self.games.is_empty() && (self.detection_lost_at.is_none() || self.active.is_some()),
             self.suppressed,
         ) {
-            AutomaticAction::Start if !device.pending() => {
-                if device.start(&self.games[0].name) {
-                    self.active = Some(Run::Automatic);
-                } else {
+            AutomaticAction::Start => {
+                let game = self.games[0].name.clone();
+                if !self.start(Run::Automatic, &game) {
                     self.suppressed = true;
                 }
             }
-            AutomaticAction::Stop => {
-                self.active = None;
-                device.restore();
-            }
-            _ => {}
+            AutomaticAction::Stop => self.stop(),
+            AutomaticAction::NoChange => self.refresh_priority(),
         }
     }
 
     fn start_manual(&mut self) {
-        if self.active.is_some() {
-            return;
+        if self.active.is_none() {
+            self.start(
+                Run::Manual {
+                    until: Instant::now() + MANUAL_LIMIT,
+                    following_games: self.detection_lost_at.is_none() && !self.games.is_empty(),
+                },
+                "ручной сеанс",
+            );
         }
-        if let Ok(device) = &mut self.device
-            && device.start("ручной сеанс")
+    }
+
+    fn start(&mut self, run: Run, game: &str) -> bool {
+        if self.device.as_ref().is_ok_and(Booster::pending)
+            || self
+                .priority
+                .as_ref()
+                .is_ok_and(BackgroundPriority::has_changes)
         {
-            self.active = Some(Run::Manual {
-                until: Instant::now() + MANUAL_LIMIT,
-                following_games: self.detection_lost_at.is_none() && !self.games.is_empty(),
-            });
+            return false;
+        }
+        self.power_active = self.device.as_mut().is_ok_and(|device| device.start(game));
+        if self.power_active
+            || self
+                .priority
+                .as_ref()
+                .is_ok_and(BackgroundPriority::has_rules)
+        {
+            self.active = Some(run);
+            self.refresh_priority();
+        }
+        self.active.is_some()
+    }
+
+    fn add_background(&mut self, path: &str) {
+        if let (Ok(priority), Some(games)) = (&mut self.priority, &self.game_paths) {
+            priority.add(path, games);
+            if self.active.is_none() && self.automatic && !self.games.is_empty() && !self.suppressed
+            {
+                self.reconcile();
+            } else {
+                self.refresh_priority();
+            }
+        }
+    }
+
+    fn remove_background(&mut self, path: &std::path::Path) {
+        if let Ok(priority) = &mut self.priority {
+            priority.remove(path);
+            if self.active.is_some() && !self.power_active && !priority.has_rules() {
+                self.stop();
+            }
+        }
+    }
+
+    fn refresh_priority(&mut self) {
+        if self.active.is_some()
+            && self.detection_lost_at.is_none()
+            && let (Ok(priority), Some(games)) = (&mut self.priority, &self.game_paths)
+        {
+            priority.refresh(games);
         }
     }
 
     fn stop(&mut self) {
         self.active = None;
+        self.power_active = false;
         self.suppressed = !self.games.is_empty();
         if let Ok(device) = &mut self.device {
             device.restore();
+        }
+        if let Ok(priority) = &mut self.priority {
+            priority.restore_all();
         }
     }
 
     fn check_active(&mut self) {
         if let Some(active) = &self.active {
             let expired = matches!(active, Run::Manual { until, .. } if Instant::now() >= *until);
-            let applied = self
-                .device
-                .as_ref()
-                .is_ok_and(|device| device.applied_now());
             let detection_timeout = matches!(active, Run::Automatic)
                 && self
                     .detection_lost_at
                     .is_some_and(|lost| lost.elapsed() >= DETECTION_GRACE);
-            if expired || !applied || detection_timeout || !ac_powered() {
+            if expired || detection_timeout {
                 self.stop();
+                return;
             }
+            if self.power_active
+                && (!ac_powered() || !self.device.as_ref().is_ok_and(Booster::applied_now))
+            {
+                if let Ok(device) = &mut self.device {
+                    device.restore();
+                }
+                self.power_active = false;
+                if !self
+                    .priority
+                    .as_ref()
+                    .is_ok_and(BackgroundPriority::has_rules)
+                {
+                    self.stop();
+                    return;
+                }
+            }
+            self.refresh_priority();
         }
     }
 }

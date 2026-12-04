@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_NO_MORE_FILES, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM},
+    Foundation::{ERROR_NO_MORE_FILES, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM},
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -41,6 +41,10 @@ impl Target {
             name,
             executable: executable.canonicalize()?,
         })
+    }
+
+    pub fn executable(&self) -> &Path {
+        &self.executable
     }
 }
 
@@ -95,20 +99,43 @@ pub fn running(targets: &[Target]) -> io::Result<Vec<Session>> {
                 .push(target);
         }
     }
-    // This snapshot contains process identities only, without CPU, memory or I/O counters.
+    let mut found = Vec::new();
+    let mut path_buffer = vec![0u16; 32_768];
+    for entry in process_entries()? {
+        if let Some(candidates) = by_name.get(&entry.filename)
+            && let Some((actual, started)) = process_identity(entry.pid, &mut path_buffer)
+            && let Some(target) = candidates.iter().find(|target| target.executable == actual)
+        {
+            found.push(Session {
+                name: target.name.clone(),
+                pid: entry.pid,
+                executable: actual,
+                started,
+            });
+        }
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
+pub struct ProcessEntry {
+    pub pid: u32,
+    pub parent: u32,
+    pub filename: OsString,
+}
+
+pub fn process_entries() -> io::Result<Vec<ProcessEntry>> {
+    // Tool Help provides process identities for this snapshot, without performance counters.
     let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    // The successful call transferred ownership of the snapshot handle.
     let snapshot = unsafe { OwnedHandle::from_raw_handle(handle) };
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut found = Vec::new();
-    let mut path_buffer = vec![0u16; 32_768];
-    // Tool Help requires the initialized dwSize and a writable entry for each call.
+    let mut processes = Vec::new();
     let mut valid = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
     while valid != 0 {
         let end = entry
@@ -117,25 +144,18 @@ pub fn running(targets: &[Target]) -> io::Result<Vec<Session>> {
             .position(|&c| c == 0)
             .unwrap_or(entry.szExeFile.len());
         let filename = OsString::from_wide(&entry.szExeFile[..end]).to_ascii_lowercase();
-        if let Some(candidates) = by_name.get(&filename)
-            && let Some((actual, started)) = process_identity(entry.th32ProcessID, &mut path_buffer)
-            && let Some(target) = candidates.iter().find(|target| target.executable == actual)
-        {
-            found.push(Session {
-                name: target.name.clone(),
-                pid: entry.th32ProcessID,
-                executable: actual,
-                started,
-            });
-        }
+        processes.push(ProcessEntry {
+            pid: entry.th32ProcessID,
+            parent: entry.th32ParentProcessID,
+            filename,
+        });
         valid = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
     }
-    let last_error = io::Error::last_os_error();
-    if last_error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
-        return Err(last_error);
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+        return Err(error);
     }
-    found.sort_unstable();
-    Ok(found)
+    Ok(processes)
 }
 
 pub fn open_windows() -> io::Result<Vec<Session>> {
@@ -198,34 +218,26 @@ fn process_identity(pid: u32, buffer: &mut [u16]) -> Option<(PathBuf, u64)> {
     }
     // A successful OpenProcess returns a handle owned by the caller.
     let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    identity_from_handle(process.as_raw_handle(), buffer).ok()
+}
+
+pub fn identity_from_handle(process: HANDLE, buffer: &mut [u16]) -> io::Result<(PathBuf, u64)> {
     let mut length = buffer.len() as u32;
     // QueryFullProcessImageNameW receives the actual buffer count in UTF-16 code units.
-    if unsafe {
-        QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut length)
-    } == 0
-    {
-        return None;
+    if unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
+        return Err(io::Error::last_os_error());
     }
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
     // Read the creation timestamp to distinguish restarts and reused PIDs.
-    if unsafe {
-        GetProcessTimes(
-            process.as_raw_handle(),
-            &mut created,
-            &mut exited,
-            &mut kernel,
-            &mut user,
-        )
-    } == 0
-    {
-        return None;
+    if unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return Err(io::Error::last_os_error());
     }
     let path = PathBuf::from(OsString::from_wide(&buffer[..length as usize]));
     let started = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    Some((path.canonicalize().ok()?, started))
+    Ok((path.canonicalize()?, started))
 }
 
 #[cfg(test)]

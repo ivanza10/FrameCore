@@ -16,3 +16,5 @@
 Интерфейс использует установленные в Windows шрифты Segoe UI и Segoe UI Semibold, если их файлы доступны. Эти шрифты не входят в ZIP. В остальных случаях используются встроенные шрифты egui.
 
 Обновлятор использует системный Windows PowerShell. Доступ к приватному репозиторию проходит через установленный пользователем [GitHub CLI](https://cli.github.com/). Пакет FrameCore содержит собственные сценарии обновления, а GitHub CLI устанавливается отдельно.
+
+Фоновые правила используют системные API Windows для чтения и смены класса приоритета. Реализация FrameCore написана самостоятельно. [SetPriorityClass](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setpriorityclass)

@@ -25,6 +25,10 @@ mod memory_check;
 #[cfg(any(windows, test))]
 mod power_trial;
 #[cfg(windows)]
+mod priority;
+#[cfg(any(windows, test))]
+mod priority_policy;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod update;

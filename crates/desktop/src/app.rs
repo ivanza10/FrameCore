@@ -81,7 +81,7 @@ pub fn run() -> eframe::Result {
         });
     });
     let notify = make_notifier();
-    scan_inventory(watch_targets.clone(), move |event| {
+    scan_inventory(watch_targets.clone(), booster.input.clone(), move |event| {
         notify(event);
     });
     let notify = make_notifier();
@@ -148,17 +148,30 @@ pub fn run() -> eframe::Result {
 
 fn scan_inventory(
     watch_targets: Sender<Vec<watch::Target>>,
+    boost_input: Sender<boost_session::Command>,
     notify: impl FnOnce(Event) + Send + 'static,
 ) {
     thread::spawn(move || {
         let inventory = catalog::discover();
-        let targets = inventory
+        let targets: Vec<_> = inventory
             .games
             .iter()
             .filter_map(|game| {
                 watch::Target::new(game.name.clone(), game.confirmed_executable()?).ok()
             })
             .collect();
+        let mut protected = inventory
+            .games
+            .iter()
+            .filter_map(|game| game.directory.canonicalize().ok())
+            .filter(|directory| directory.parent().is_some())
+            .collect::<Vec<_>>();
+        protected.extend(
+            targets
+                .iter()
+                .map(|target| target.executable().to_path_buf()),
+        );
+        let _ = boost_input.send(boost_session::Command::GamePaths(protected));
         let _ = watch_targets.send(targets);
         notify(Event::Inventory(inventory));
     });
@@ -285,6 +298,7 @@ struct App {
     sessions: Option<watch::State>,
     booster: boost_session::Service,
     boost_status: Option<boost_session::Status>,
+    background_exe: String,
     memory_before: Option<memory_check::Snapshot>,
     memory_after: Option<memory_check::Snapshot>,
     memory_pending: bool,
@@ -354,6 +368,7 @@ impl App {
             sessions: None,
             booster,
             boost_status: None,
+            background_exe: String::new(),
             memory_before: None,
             memory_after: None,
             memory_pending: false,
@@ -388,9 +403,11 @@ impl App {
     fn refresh_games(&mut self, ctx: &Context) {
         self.inventory_pending = true;
         let (sender, ctx) = (self.sender.clone(), ctx.clone());
-        scan_inventory(self.watch_targets.clone(), move |event| {
-            post(&sender, &ctx, event)
-        });
+        scan_inventory(
+            self.watch_targets.clone(),
+            self.booster.input.clone(),
+            move |event| post(&sender, &ctx, event),
+        );
     }
 
     fn request_sample(&mut self, ctx: &Context) {
@@ -999,6 +1016,15 @@ impl App {
 
         let mode = self.boost_status.as_ref().map(|status| status.mode);
         let active = mode.is_some_and(Mode::active);
+        let running = self
+            .boost_status
+            .as_ref()
+            .is_some_and(|status| status.running);
+        let has_background = self
+            .boost_status
+            .as_ref()
+            .and_then(|status| status.background.as_ref().ok())
+            .is_some_and(|status| !status.paths.is_empty());
         let restore = mode == Some(Mode::RestoreRequired);
         let plan = booster::current_plan_name().unwrap_or_else(|_| "недоступна".into());
         let preserve_cortex = crate::power_trial::is_razer_cortex_plan(&plan);
@@ -1007,6 +1033,9 @@ impl App {
         let warning = ui.visuals().warn_fg_color;
         let (text, color, filled) = match mode {
             None => ("Проверяем состояние Booster…", muted, false),
+            Some(Mode::Off | Mode::Waiting) if running => {
+                ("Сеанс ждёт выбранных фоновых задач", accent, false)
+            }
             Some(Mode::Off | Mode::Waiting) if preserve_cortex => {
                 ("Схема Cortex остаётся активной", accent, false)
             }
@@ -1014,16 +1043,14 @@ impl App {
             Some(Mode::Waiting) => ("Ждёт запуска игры", accent, false),
             Some(Mode::ActiveAutomatic) => ("Booster включён автоматически", accent, true),
             Some(Mode::ActiveManual) => ("Booster включён вручную", accent, true),
-            Some(Mode::RestoreRequired) => {
-                ("Прежняя схема питания не восстановлена", warning, true)
-            }
+            Some(Mode::RestoreRequired) => ("Требуется восстановление настроек", warning, true),
             Some(Mode::Unavailable) => ("Booster недоступен", muted, false),
         };
         design::hero(
             ui,
             |ui| {
                 design::title(ui, "Game Boost", true);
-                ui.weak("Схема питания на время игры");
+                ui.weak("Схема питания и фоновые задачи на время игры");
                 ui.add_space(14.0);
                 let mut automatic = self
                     .boost_status
@@ -1031,8 +1058,8 @@ impl App {
                     .is_some_and(|status| status.automatic);
                 let enabled = mode.is_some_and(|mode| mode != Mode::Unavailable);
                 let label = if restore {
-                    "Вернуть прежнюю схему"
-                } else if active {
+                    "Восстановить настройки"
+                } else if running {
                     "Выключить Booster"
                 } else {
                     "Включить сейчас"
@@ -1040,12 +1067,16 @@ impl App {
                 if design::power(
                     ui,
                     label,
-                    active || restore || (enabled && !preserve_cortex && self.started.is_none()),
+                    running
+                        || restore
+                        || (enabled
+                            && (!preserve_cortex || has_background)
+                            && self.started.is_none()),
                     active,
                 )
                 .clicked()
                 {
-                    let command = if active || restore {
+                    let command = if running || restore {
                         Command::Stop
                     } else {
                         Command::StartManual
@@ -1108,7 +1139,11 @@ impl App {
         design::row(
             ui,
             "Смена схемы питания",
-            if active {
+            if self
+                .boost_status
+                .as_ref()
+                .is_some_and(|status| status.power_active)
+            {
                 "Высокая производительность"
             } else {
                 ""
@@ -1119,6 +1154,73 @@ impl App {
                 ui.weak("Ручной режим можно выключить кнопкой. Он также завершится через час или после закрытия последней игры, если FrameCore видел запущенные игры при включении.");
             },
         );
+        self.background_apps(ui);
+    }
+
+    fn background_apps(&mut self, ui: &mut Ui) {
+        use boost_session::Command;
+        let hint = self
+            .boost_status
+            .as_ref()
+            .and_then(|status| status.background.as_ref().ok())
+            .map_or_else(String::new, |status| {
+                format!("Понижено: {}", status.lowered)
+            });
+        design::row(ui, "Фоновые задачи", &hint, false, |ui| {
+            let Some(status) = self.boost_status.as_ref() else {
+                return;
+            };
+            let status = match &status.background {
+                Ok(status) => status,
+                Err(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    return;
+                }
+            };
+            ui.label("Во время сеанса снижать обычный приоритет выбранных фоновых программ до «Ниже обычного».");
+            ui.weak("Добавляйте только программы, которые готовы замедлить. Выбранные программы продолжат работу. Если открыть их окно, FrameCore вернёт исходный приоритет.");
+            ui.label("Путь к файлу фоновой программы (.exe)");
+            ui.add_enabled(
+                !self.inventory_pending && self.started.is_none(),
+                TextEdit::singleline(&mut self.background_exe)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(r"C:\Apps\Tool.exe"),
+            );
+            if ui
+                .add_enabled(
+                    !self.inventory_pending
+                        && self.started.is_none()
+                        && !self.background_exe.trim().is_empty(),
+                    egui::Button::new("Разрешить снижение приоритета"),
+                )
+                .clicked()
+            {
+                let _ = self
+                    .booster
+                    .input
+                    .send(Command::AddBackground(self.background_exe.clone()));
+            }
+            if status.paths.is_empty() {
+                ui.weak("Выбранных программ нет.");
+            }
+            for path in &status.paths {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(self.started.is_none(), egui::Button::new("Убрать правило"))
+                        .clicked()
+                    {
+                        let _ = self
+                            .booster
+                            .input
+                            .send(Command::RemoveBackground(path.clone()));
+                    }
+                    ui.add(Label::new(path.display().to_string()).wrap());
+                });
+            }
+            if let Some(error) = &status.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        });
     }
 
     fn discovery_settings(&mut self, ui: &mut Ui) {
@@ -1329,7 +1431,7 @@ impl App {
             && !self.memory_pending
             && matches!(&self.sessions, Some((_, Ok(games))) if games.is_empty())
             && self.boost_status.as_ref().is_some_and(|status| {
-                !status.mode.active() && status.mode != boost_session::Mode::RestoreRequired
+                !status.running && status.mode != boost_session::Mode::RestoreRequired
             })
     }
 
