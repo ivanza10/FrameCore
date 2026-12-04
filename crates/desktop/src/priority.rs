@@ -181,13 +181,12 @@ impl BackgroundPriority {
         }
     }
 
-    pub fn set_browser(&mut self, app: Browser, enabled: bool) {
-        let mut browsers = self.browsers.clone();
-        if enabled {
-            browsers.insert(app);
+    pub fn set_browsers(&mut self, enabled: bool) {
+        let browsers = if enabled {
+            Browser::ALL.into_iter().collect()
         } else {
-            browsers.remove(&app);
-        }
+            BTreeSet::new()
+        };
         match store(&self.dir, "background-browsers.json", &browsers) {
             Ok(()) => {
                 self.browsers = browsers;

@@ -4,7 +4,7 @@ use crate::{
     memory_check::{self, StandbyTrim},
     power_trial::{AutomaticAction, automatic_action},
     priority::{self, BackgroundPriority},
-    priority_policy::{Browser, SyncApp},
+    priority_policy::SyncApp,
     watch,
 };
 use std::{
@@ -56,7 +56,7 @@ pub enum Command {
     AddBackground(String),
     RemoveBackground(PathBuf),
     SetSyncApp(SyncApp, bool),
-    SetBrowser(Browser, bool),
+    SetBrowsers(bool),
     SetAutomatic(bool),
     KeepPowerPlan(bool),
     AutoTrim(bool),
@@ -174,8 +174,8 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
             Ok(Command::SetSyncApp(app, enabled)) => {
                 session.configure_priority(|priority| priority.set_sync_app(app, enabled))
             }
-            Ok(Command::SetBrowser(app, enabled)) => {
-                session.configure_priority(|priority| priority.set_browser(app, enabled))
+            Ok(Command::SetBrowsers(enabled)) => {
+                session.configure_priority(|priority| priority.set_browsers(enabled))
             }
             Ok(Command::SetAutomatic(enabled)) => session.set_automatic(enabled),
             Ok(Command::KeepPowerPlan(keep)) => session.set_keep_power_plan(keep),
