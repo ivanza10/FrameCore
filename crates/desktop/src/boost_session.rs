@@ -38,6 +38,7 @@ impl Mode {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Status {
     pub automatic: bool,
+    pub keep_power_plan: bool,
     pub running: bool,
     pub power_active: bool,
     pub background: Result<priority::Status, String>,
@@ -52,6 +53,7 @@ pub enum Command {
     RemoveBackground(PathBuf),
     SetSyncApp(SyncApp, bool),
     SetAutomatic(bool),
+    KeepPowerPlan(bool),
     StartManual,
     Stop,
     Exit,
@@ -101,6 +103,9 @@ struct Session {
     games: Vec<watch::Session>,
     detection_lost_at: Option<Instant>,
     preference: io::Result<PathBuf>,
+    power_preference: io::Result<PathBuf>,
+    keep_power_plan: bool,
+    power_setting_error: Option<String>,
     setting_error: Option<String>,
 }
 
@@ -110,6 +115,11 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
         Ok(path) => read_preference(path),
         Err(err) => Err(io::Error::other(err.to_string())),
     };
+    let power_preference = data_dir().map(|dir| dir.join("booster-keep-power.json"));
+    let power_setting = power_preference
+        .as_ref()
+        .map_err(|error| io::Error::other(error.to_string()))
+        .and_then(|path| read_preference(path));
     let mut session = Session {
         device: Booster::open().map_err(|err| err.to_string()),
         active: None,
@@ -121,6 +131,9 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
         games: Vec::new(),
         detection_lost_at: None,
         preference,
+        power_preference,
+        keep_power_plan: power_setting.as_ref().copied().unwrap_or(true),
+        power_setting_error: power_setting.err().map(|error| error.to_string()),
         setting_error: setting.err().map(|err| err.to_string()),
     };
     let mut last_status = None;
@@ -146,6 +159,7 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
             Ok(Command::RemoveBackground(path)) => session.remove_background(&path),
             Ok(Command::SetSyncApp(app, enabled)) => session.set_sync_app(app, enabled),
             Ok(Command::SetAutomatic(enabled)) => session.set_automatic(enabled),
+            Ok(Command::KeepPowerPlan(keep)) => session.set_keep_power_plan(keep),
             Ok(Command::StartManual) => session.start_manual(),
             Ok(Command::Stop) => session.stop(),
             Err(RecvTimeoutError::Timeout) => session.check_active(),
@@ -178,6 +192,7 @@ impl Session {
         };
         Status {
             automatic: self.automatic,
+            keep_power_plan: self.keep_power_plan,
             running: self.active.is_some(),
             power_active: self.power_active,
             background,
@@ -185,6 +200,7 @@ impl Session {
             notice: self
                 .setting_error
                 .as_ref()
+                .or(self.power_setting_error.as_ref())
                 .map(|error| {
                     (
                         format!("Не удалось сохранить или прочитать настройку Booster: {error}"),
@@ -192,6 +208,24 @@ impl Session {
                     )
                 })
                 .or(notice),
+        }
+    }
+
+    fn set_keep_power_plan(&mut self, keep: bool) {
+        if self.active.is_some() {
+            return;
+        }
+        let result = self
+            .power_preference
+            .as_ref()
+            .map_err(|error| io::Error::other(error.to_string()))
+            .and_then(|path| store_preference(path, keep));
+        match result {
+            Ok(()) => {
+                self.keep_power_plan = keep;
+                self.power_setting_error = None;
+            }
+            Err(error) => self.power_setting_error = Some(error.to_string()),
         }
     }
 
@@ -287,7 +321,8 @@ impl Session {
         {
             return false;
         }
-        self.power_active = self.device.as_mut().is_ok_and(|device| device.start(game));
+        self.power_active =
+            !self.keep_power_plan && self.device.as_mut().is_ok_and(|device| device.start(game));
         if self.power_active
             || self
                 .priority

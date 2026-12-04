@@ -1,6 +1,6 @@
 use crate::{
-    background, boost_session, booster, capture, catalog, design, hardware, memory_check, tray,
-    update, watch,
+    background, boost_session, booster, capture, catalog, comparison, design, hardware,
+    memory_check, tray, update, watch,
 };
 use eframe::egui::{
     self, ComboBox, Context, Frame, Label, RichText, ScrollArea, Stroke, TextEdit, Ui,
@@ -254,6 +254,14 @@ struct Baseline {
     slow_per_minute: f64,
 }
 
+struct SeriesRun {
+    name: String,
+    conditions: comparison::Conditions,
+    profile: comparison::Profile,
+    framecore: Option<comparison::FrameCoreActions>,
+    lowered_at_start: usize,
+}
+
 impl Baseline {
     fn from_result(result: &capture::Benchmark, mode: RecordedBoost) -> Self {
         Self {
@@ -305,6 +313,10 @@ struct App {
     memory_error: Option<String>,
     own_trim: Option<memory_check::OwnTrim>,
     baseline: Option<Baseline>,
+    comparison: comparison::Journal,
+    comparison_name: String,
+    comparison_status: Option<(String, bool)>,
+    series_run: Option<SeriesRun>,
     recorded_boost: RecordedBoost,
     games: Vec<catalog::Game>,
     manual_games: Vec<catalog::Game>,
@@ -340,6 +352,13 @@ impl App {
         } = background;
         let window_behavior = background::WindowBehavior::load();
         let window_behavior_error = window_behavior.as_ref().err().map(ToString::to_string);
+        let comparison = catalog::data_dir().and_then(|dir| comparison::Journal::load(&dir));
+        let comparison_status = comparison.as_ref().err().map(|error| {
+            (
+                format!("Не удалось открыть журнал сравнений: {error}"),
+                true,
+            )
+        });
         Self {
             page: Page::Booster,
             backdrop: design::Backdrop::default(),
@@ -375,6 +394,10 @@ impl App {
             memory_error: None,
             own_trim: None,
             baseline: None,
+            comparison: comparison.unwrap_or_default(),
+            comparison_name: String::new(),
+            comparison_status,
+            series_run: None,
             recorded_boost: RecordedBoost::Unknown,
             games: Vec::new(),
             manual_games: Vec::new(),
@@ -483,7 +506,7 @@ impl App {
         }
     }
 
-    fn start(&mut self, ctx: &Context) {
+    fn start(&mut self, ctx: &Context, profile: Option<comparison::Profile>) {
         if matches!(self.update_status, update::Status::Downloading) {
             self.error = Some("Дождитесь загрузки обновления перед замером.".into());
             return;
@@ -522,6 +545,21 @@ impl App {
             );
             return;
         }
+        let boost = RecordedBoost::from_status(self.boost_status.as_ref());
+        self.series_run = if let Some(profile) = profile {
+            match self.prepare_series(profile, &executable, &presentmon, boost) {
+                Ok(run) => Some(run),
+                Err(error) => {
+                    self.comparison_status = Some((error, true));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if self.series_run.is_some() {
+            self.comparison_status = None;
+        }
         let (sender, ctx, seconds) = (self.sender.clone(), ctx.clone(), self.seconds);
         let collect_diagnostics = self.collect_diagnostics;
         self.cancel.store(false, Ordering::Relaxed);
@@ -529,7 +567,7 @@ impl App {
         self.started = Some(Instant::now());
         self.error = None;
         self.result = None;
-        self.recorded_boost = RecordedBoost::from_status(self.boost_status.as_ref());
+        self.recorded_boost = boost;
         thread::spawn(move || {
             let result = capture::run(
                 name,
@@ -541,6 +579,122 @@ impl App {
             );
             post(&sender, &ctx, Event::Benchmark(result));
         });
+    }
+
+    fn prepare_series(
+        &self,
+        profile: comparison::Profile,
+        executable: &std::path::Path,
+        presentmon: &std::path::Path,
+        boost: RecordedBoost,
+    ) -> Result<SeriesRun, String> {
+        let status = self
+            .boost_status
+            .as_ref()
+            .ok_or("Дождитесь статуса Booster.")?;
+        if profile.requires_framecore() {
+            if boost != RecordedBoost::On {
+                return Err(
+                    "Для прогона FrameCore дождитесь, пока Booster применит хотя бы одно действие."
+                        .into(),
+                );
+            }
+        } else if boost != RecordedBoost::Off || status.running || status.automatic {
+            return Err(
+                "Остановите Booster FrameCore и отключите его автозапуск для этого прогона.".into(),
+            );
+        }
+        let name = self.comparison_name.trim().to_owned();
+        let canonical =
+            |path: &std::path::Path| path.canonicalize().map_err(|error| error.to_string());
+        let conditions = comparison::Conditions {
+            executable: canonical(executable)?,
+            presentmon: canonical(presentmon)?,
+            seconds: self.seconds,
+            diagnostics: self.collect_diagnostics,
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        let framecore = profile
+            .requires_framecore()
+            .then(|| comparison::FrameCoreActions {
+                power_active: status.power_active,
+                background_paths: status
+                    .background
+                    .as_ref()
+                    .map_or_else(|_| Vec::new(), |background| background.paths.clone()),
+                sync_apps: status.background.as_ref().map_or_else(
+                    |_| Vec::new(),
+                    |background| {
+                        background
+                            .sync_apps
+                            .iter()
+                            .map(|app| app.label().to_owned())
+                            .collect()
+                    },
+                ),
+            });
+        if let Some(series) = self.comparison.get(&name) {
+            series.check(&conditions)?;
+            if let Some(actions) = &framecore {
+                series.check_framecore(actions)?;
+            }
+        }
+        Ok(SeriesRun {
+            name,
+            conditions,
+            profile,
+            framecore,
+            lowered_at_start: status
+                .background
+                .as_ref()
+                .map_or(0, |background| background.lowered),
+        })
+    }
+
+    fn finish_series(&mut self, run: SeriesRun, result: &capture::Benchmark) -> Result<(), String> {
+        let expected = if run.profile.requires_framecore() {
+            RecordedBoost::On
+        } else {
+            RecordedBoost::Off
+        };
+        let duration = result.capture.duration_seconds();
+        if self.recorded_boost != expected {
+            return Err(
+                "Состояние Booster изменилось. Прогон не добавлен в серию, CSV сохранён.".into(),
+            );
+        }
+        if result.cancelled
+            || result.executable != run.conditions.executable
+            || (duration - run.conditions.seconds as f64).abs() > 5.0
+            || (run.conditions.diagnostics && !matches!(&result.diagnostics, Some(Ok(_))))
+        {
+            return Err(
+                "Прогон неполный или не удалось записать показатели ПК. CSV сохранён отдельно."
+                    .into(),
+            );
+        }
+        let low_fps = result
+            .capture
+            .low_1_fps
+            .ok_or("Кадров недостаточно для расчёта 1% Low.")?;
+        let dir = catalog::data_dir().map_err(|error| error.to_string())?;
+        self.comparison = comparison::Journal::append(
+            &dir,
+            run.name,
+            run.conditions,
+            comparison::Run {
+                profile: run.profile,
+                csv: result.csv.clone(),
+                average_fps: result.capture.average_fps,
+                low_fps,
+                slow_per_minute: result.capture.slow_frames_per_minute(),
+                available_memory_bytes: result.median_available_memory,
+                framecore: run.framecore,
+                lowered_at_start: run.lowered_at_start,
+            },
+        )
+        .map_err(|error| format!("Не удалось добавить прогон: {error}"))?;
+        Ok(())
     }
 
     fn save_game(&mut self, ctx: &Context) {
@@ -758,7 +912,8 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.add(design::primary("Начать замер")).clicked() {
-                        self.start(ui.ctx());
+                        self.comparison_status = None;
+                        self.start(ui.ctx(), None);
                     }
                     ui.checkbox(&mut self.collect_diagnostics, "Записать загрузку ПК и расход памяти")
                         .on_hover_text("Процессор, видеокарта, диск, память и активность программ сохраняются в отдельный JSON.");
@@ -844,6 +999,15 @@ impl App {
                 ui.weak("FPS и время кадра сохраняются в CSV. Показатели ПК сохраняются отдельно.");
             },
         );
+        design::row(
+            ui,
+            "Сравнение с Cortex и LeanFPS",
+            "Серии замеров",
+            false,
+            |ui| {
+                self.comparison_ui(ui);
+            },
+        );
         let result_status = if self.result.is_some() {
             "Готов"
         } else if self.started.is_some() {
@@ -887,6 +1051,113 @@ impl App {
                 }
             },
         );
+    }
+
+    fn comparison_ui(&mut self, ui: &mut Ui) {
+        use comparison::{Profile, Series};
+        ui.label("Сравните четыре режима в одной сцене. FrameCore меняет порядок между раундами и показывает медианы после трёх полных раундов.");
+        ui.add_enabled_ui(self.started.is_none(), |ui| {
+            ui.label("Название серии");
+            ui.add(
+                TextEdit::singleline(&mut self.comparison_name)
+                    .char_limit(120)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Например, Tarkov PvE · Таможня · один маршрут"),
+            );
+            if self.comparison.names().next().is_some() {
+                ComboBox::from_id_salt("comparison_series")
+                    .selected_text("Открыть сохранённую серию")
+                    .show_ui(ui, |ui| {
+                        for name in self.comparison.names() {
+                            if ui
+                                .selectable_label(self.comparison_name == name, name)
+                                .clicked()
+                            {
+                                self.comparison_name = name.to_owned();
+                                self.comparison_status = None;
+                            }
+                        }
+                    });
+            }
+        });
+        if !self.comparison_name.trim().is_empty() {
+            let series = self.comparison.get(self.comparison_name.trim());
+            let profile = series.map_or(Profile::Windows, Series::next);
+            let completed = series.map_or(0, Series::completed);
+            ui.label(format!(
+                "Следующий прогон · {} · раунд {}",
+                profile.label(),
+                completed / Profile::ALL.len() + 1
+            ));
+            ui.weak(match profile {
+                Profile::Windows => "Выключите буст во всех трёх приложениях и верните обычную схему питания Windows.",
+                Profile::FrameCore => "Выключите буст в Cortex и LeanFPS, затем включите Booster FrameCore.",
+                Profile::Cortex => "Оставьте включённым только буст Razer Cortex.",
+                Profile::LeanFps => "Оставьте включённым только буст LeanFPS.",
+            });
+            ui.weak("Состояние Cortex, LeanFPS и условия в игре подтверждаете вы. Длительность и запись нагрузки берутся из настроек выше.");
+            if ui
+                .add_enabled(
+                    self.started.is_none(),
+                    egui::Button::new("Записать прогон серии"),
+                )
+                .clicked()
+            {
+                self.comparison_status = None;
+                self.error = None;
+                self.start(ui.ctx(), Some(profile));
+                if self.comparison_status.is_none()
+                    && self.started.is_none()
+                    && let Some(error) = &self.error
+                {
+                    self.comparison_status = Some((error.clone(), true));
+                }
+            }
+            if let Some(series) = self.comparison.get(self.comparison_name.trim()) {
+                ui.weak(format!(
+                    "Сохранено прогонов: {} · полных раундов: {}",
+                    series.completed(),
+                    series.rounds()
+                ));
+                if series.rounds() >= Profile::MIN_ROUNDS {
+                    egui::Grid::new("profile_rounds")
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for heading in [
+                                "Режим",
+                                "Средний FPS",
+                                "1% Low",
+                                "Кадры ≥ 50 мс / мин",
+                                "Доступно RAM",
+                            ] {
+                                ui.label(heading);
+                            }
+                            ui.end_row();
+                            for profile in Profile::ALL {
+                                if let Some(summary) = series.summary(profile) {
+                                    ui.label(profile.label());
+                                    ui.label(format!("{:.1}", summary.average_fps));
+                                    ui.label(format!("{:.1}", summary.low_fps));
+                                    ui.label(format!("{:.1}", summary.slow_per_minute));
+                                    ui.label(summary.available_memory_bytes.map_or_else(
+                                        || "—".into(),
+                                        |bytes| format!("{:.0} МиБ", bytes as f64 / 1_048_576.0),
+                                    ));
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    ui.weak("Медианы по полным раундам. Выше 1% Low и меньше длинных кадров обычно означают более плавную игру.");
+                }
+            }
+        }
+        if let Some((message, error)) = &self.comparison_status {
+            if *error {
+                ui.colored_label(ui.visuals().error_fg_color, message);
+            } else {
+                ui.label(message);
+            }
+        }
     }
 
     fn request_memory(&mut self, ctx: &Context, before: bool) {
@@ -1150,7 +1421,19 @@ impl App {
             },
             false,
             |ui| {
-                ui.label("Booster временно включает «Высокую производительность» и восстанавливает прежнюю схему после сеанса. Если активна Razer Cortex Power Plan, FrameCore оставляет её включённой.");
+                if let Some(status) = &self.boost_status {
+                    let mut keep = status.keep_power_plan;
+                    if ui
+                        .add_enabled(
+                            !status.running && self.started.is_none(),
+                            egui::Checkbox::new(&mut keep, "Сохранять текущую схему питания"),
+                        )
+                        .changed()
+                    {
+                        let _ = self.booster.input.send(Command::KeepPowerPlan(keep));
+                    }
+                }
+                ui.label("Схему можно сохранить и использовать только правила фонового приоритета. Если переключение разрешено, Booster может временно включить «Высокую производительность» и затем вернуть прежнюю схему. Активную Razer Cortex Power Plan FrameCore сохраняет.");
                 ui.weak("Ручной режим можно выключить кнопкой. Он также завершится через час или после закрытия последней игры, если FrameCore видел запущенные игры при включении.");
             },
         );
@@ -1776,7 +2059,11 @@ impl eframe::App for App {
                 Event::Sessions(state) => self.sessions = Some(state),
                 Event::BoostStatus(status) => {
                     let mode = RecordedBoost::from_status(Some(&status));
-                    if self.started.is_some() && self.recorded_boost != mode {
+                    let power_changed = self
+                        .boost_status
+                        .as_ref()
+                        .is_some_and(|previous| previous.power_active != status.power_active);
+                    if self.started.is_some() && (self.recorded_boost != mode || power_changed) {
                         self.recorded_boost = RecordedBoost::Mixed;
                     }
                     self.boost_status = Some(status);
@@ -1828,10 +2115,27 @@ impl eframe::App for App {
                 }
                 Event::Benchmark(result) => {
                     self.started = None;
-                    self.collect_diagnostics = false;
+                    let run = self.series_run.take();
+                    if run.is_none() {
+                        self.collect_diagnostics = false;
+                    }
                     match result {
-                        Ok(result) => self.result = Some(result),
-                        Err(error) => self.error = Some(error),
+                        Ok(result) => {
+                            if let Some(run) = run {
+                                self.comparison_status =
+                                    Some(match self.finish_series(run, &result) {
+                                        Ok(()) => ("Прогон добавлен в серию.".into(), false),
+                                        Err(error) => (error, true),
+                                    });
+                            }
+                            self.result = Some(result);
+                        }
+                        Err(error) => {
+                            if run.is_some() {
+                                self.comparison_status = Some((error.clone(), true));
+                            }
+                            self.error = Some(error);
+                        }
                     }
                 }
             }

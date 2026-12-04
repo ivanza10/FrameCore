@@ -20,3 +20,5 @@
 Фоновые правила используют системные API Windows для чтения и смены класса приоритета. Реализация FrameCore написана самостоятельно. [SetPriorityClass](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setpriorityclass)
 
 OneDrive, Dropbox и Google Drive упомянуты в правилах определения установленных приложений. Их программы и библиотеки в поставку FrameCore не входят.
+
+Razer Cortex и LeanFPS указаны как режимы сравнительного замера. Их компоненты не входят в пакет FrameCore.

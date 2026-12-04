@@ -12,6 +12,8 @@ mod booster;
 mod capture;
 #[cfg(windows)]
 mod catalog;
+#[cfg(any(windows, test))]
+mod comparison;
 #[cfg(windows)]
 mod design;
 #[cfg(windows)]

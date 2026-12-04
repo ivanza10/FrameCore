@@ -174,6 +174,21 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    pub fn median_available_memory(&self) -> Option<u64> {
+        let mut bytes: Vec<_> = self
+            .report
+            .samples
+            .iter()
+            .filter_map(|sample| sample.memory.as_ref().map(|memory| memory.available_bytes))
+            .collect();
+        if bytes.is_empty() {
+            return None;
+        }
+        bytes.sort_unstable();
+        let middle = bytes.len() / 2;
+        Some(u64::midpoint(bytes[(bytes.len() - 1) / 2], bytes[middle]))
+    }
+
     pub fn new(game_pid: u32) -> Result<Self, String> {
         let mut frequency = 0;
         // The pointer is valid for one signed 64-bit frequency value.

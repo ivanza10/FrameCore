@@ -20,6 +20,7 @@ pub struct Benchmark {
     pub csv: PathBuf,
     pub capture: Capture,
     pub diagnostics: Option<Result<PathBuf, String>>,
+    pub median_available_memory: Option<u64>,
     pub cancelled: bool,
 }
 
@@ -158,6 +159,9 @@ pub fn run(
             String::from_utf8_lossy(&output).trim()
         ));
     }
+    let median_available_memory = recorder
+        .as_ref()
+        .and_then(|sampler| sampler.as_ref().ok()?.median_available_memory());
     let diagnostics = recorder.map(|sampler| {
         let path = path.with_extension("system.json");
         sampler.and_then(|sampler| {
@@ -183,6 +187,7 @@ pub fn run(
         csv: path,
         capture,
         diagnostics,
+        median_available_memory,
         cancelled,
     })
 }
