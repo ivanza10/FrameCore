@@ -16,6 +16,25 @@ pub enum Profile {
     MemoryBoost,
     MemoryTrim,
     MemoryBoth,
+    QuickFrameCore,
+    QuickLeanFps,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Suite {
+    Quick,
+    Memory,
+    Full,
+}
+
+impl Suite {
+    pub fn profiles(self) -> &'static [Profile] {
+        match self {
+            Self::Quick => &[Profile::QuickFrameCore, Profile::QuickLeanFps],
+            Self::Memory => &Profile::MEMORY,
+            Self::Full => &Profile::ALL,
+        }
+    }
 }
 
 impl Profile {
@@ -31,9 +50,9 @@ impl Profile {
     pub fn label(self) -> &'static str {
         match self {
             Self::Windows => "Windows без буста",
-            Self::FrameCore => "FrameCore",
+            Self::FrameCore | Self::QuickFrameCore => "FrameCore",
             Self::Cortex => "Razer Cortex",
-            Self::LeanFps => "LeanFPS",
+            Self::LeanFps | Self::QuickLeanFps => "LeanFPS",
             Self::MemoryBaseline => "Без буста и очистки",
             Self::MemoryBoost => "Только буст",
             Self::MemoryTrim => "Только очистка RAM",
@@ -42,7 +61,10 @@ impl Profile {
     }
 
     pub fn requires_framecore(self) -> bool {
-        matches!(self, Self::FrameCore | Self::MemoryBoost | Self::MemoryBoth)
+        matches!(
+            self,
+            Self::FrameCore | Self::QuickFrameCore | Self::MemoryBoost | Self::MemoryBoth
+        )
     }
 
     pub fn requires_trim(self) -> bool {
@@ -51,6 +73,16 @@ impl Profile {
 
     pub fn memory_series(self) -> bool {
         matches!(self, Self::MemoryBaseline | Self::MemoryBoost) || self.requires_trim()
+    }
+
+    pub fn suite(self) -> Suite {
+        if self.memory_series() {
+            Suite::Memory
+        } else if matches!(self, Self::QuickFrameCore | Self::QuickLeanFps) {
+            Suite::Quick
+        } else {
+            Suite::Full
+        }
     }
 }
 
@@ -88,6 +120,8 @@ pub struct FrameCoreActions {
     pub efficiency: bool,
     #[serde(default)]
     pub sync_profile: bool,
+    #[serde(default)]
+    pub memory_priority: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,31 +138,30 @@ pub struct Summary {
 }
 
 impl Series {
-    pub fn profiles(&self) -> [Profile; 4] {
-        if self
-            .runs
+    pub fn suite(&self) -> Suite {
+        self.runs
             .first()
-            .is_some_and(|run| run.profile.memory_series())
-        {
-            Profile::MEMORY
-        } else {
-            Profile::ALL
-        }
+            .map_or(Suite::Full, |run| run.profile.suite())
+    }
+
+    pub fn profiles(&self) -> &'static [Profile] {
+        self.suite().profiles()
     }
 
     pub fn minimum_rounds(&self) -> usize {
-        if self.profiles() == Profile::MEMORY {
-            1
-        } else {
+        if self.suite() == Suite::Full {
             Profile::MIN_ROUNDS
+        } else {
+            1
         }
     }
 
     pub fn next(&self) -> Profile {
         // Swap which profile goes first each round to reduce order effects.
         let round = self.rounds();
-        let position = self.runs.len() % Profile::ALL.len();
-        self.profiles()[(round + position) % Profile::ALL.len()]
+        let profiles = self.profiles();
+        let position = self.runs.len() % profiles.len();
+        profiles[(round + position) % profiles.len()]
     }
 
     pub fn completed(&self) -> usize {
@@ -136,7 +169,7 @@ impl Series {
     }
 
     pub fn rounds(&self) -> usize {
-        self.completed() / Profile::ALL.len()
+        self.completed() / self.profiles().len()
     }
 
     pub fn check(&self, conditions: &Conditions) -> Result<(), &'static str> {
@@ -167,7 +200,7 @@ impl Series {
         if rounds < self.minimum_rounds() {
             return None;
         }
-        let runs: Vec<_> = self.runs[..rounds * Profile::ALL.len()]
+        let runs: Vec<_> = self.runs[..rounds * self.profiles().len()]
             .iter()
             .filter(|run| run.profile == profile)
             .collect();
@@ -246,8 +279,8 @@ impl Journal {
         if run.profile.requires_trim() != run.trim_available_bytes.is_some() {
             return Err("Факт очистки RAM не соответствует режиму этого прогона.");
         }
-        let expected = if series.runs.is_empty() && run.profile.memory_series() {
-            Profile::MemoryBaseline
+        let expected = if series.runs.is_empty() {
+            run.profile.suite().profiles()[0]
         } else {
             series.next()
         };
@@ -265,6 +298,62 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_pair_reports_after_two_runs_and_alternates_order() {
+        let conditions = Conditions {
+            executable: "game.exe".into(),
+            presentmon: "presentmon.exe".into(),
+            seconds: 60,
+            diagnostics: true,
+            version: "1".into(),
+        };
+        let mut journal = Journal::default();
+        let name = "quick".to_owned();
+        for (index, profile) in [
+            Profile::QuickFrameCore,
+            Profile::QuickLeanFps,
+            Profile::QuickLeanFps,
+            Profile::QuickFrameCore,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            journal
+                .add(
+                    name.clone(),
+                    conditions.clone(),
+                    Run {
+                        profile,
+                        csv: format!("{index}.csv").into(),
+                        average_fps: 60.0,
+                        low_fps: 40.0,
+                        slow_per_minute: index as f64,
+                        available_memory_bytes: Some(1000),
+                        framecore: None,
+                        lowered_at_start: 0,
+                        trim_available_bytes: None,
+                    },
+                )
+                .unwrap();
+            let series = journal.get(&name).unwrap();
+            assert_eq!(series.rounds(), [0, 1, 1, 2][index]);
+            assert_eq!(
+                series.summary(Profile::QuickFrameCore).is_some(),
+                index >= 1
+            );
+            assert!(series.summary(Profile::Cortex).is_none());
+            if index == 2 {
+                assert_eq!(
+                    series
+                        .summary(Profile::QuickLeanFps)
+                        .unwrap()
+                        .slow_per_minute,
+                    1.0
+                );
+            }
+        }
+    }
 
     #[test]
     fn separates_all_four_memory_cases_and_rejects_missing_trim() {
@@ -355,6 +444,7 @@ mod tests {
                         browsers: Vec::new(),
                         efficiency: false,
                         sync_profile: false,
+                        memory_priority: false,
                     }),
                     lowered_at_start: 0,
                     trim_available_bytes: None,
@@ -383,6 +473,7 @@ mod tests {
                     browsers: Vec::new(),
                     efficiency: false,
                     sync_profile: false,
+                    memory_priority: false,
                 })
                 .is_err()
         );

@@ -17,16 +17,17 @@ use std::{
     path::{Path, PathBuf},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+    Foundation::{ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0},
     System::{
         RemoteDesktop::ProcessIdToSessionId,
         Threading::{
             BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, GetProcessInformation,
-            IsProcessCritical, NORMAL_PRIORITY_CLASS, OpenProcess,
+            IsProcessCritical, MEMORY_PRIORITY_BELOW_NORMAL, MEMORY_PRIORITY_INFORMATION,
+            MEMORY_PRIORITY_NORMAL, NORMAL_PRIORITY_CLASS, OpenProcess,
             PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, ProcessPowerThrottling, SetPriorityClass,
-            SetProcessInformation, WaitForSingleObject,
+            PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, ProcessMemoryPriority,
+            ProcessPowerThrottling, SetPriorityClass, SetProcessInformation, WaitForSingleObject,
         },
     },
     UI::WindowsAndMessaging::{GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId},
@@ -39,6 +40,8 @@ struct Change {
     path: PathBuf,
     #[serde(default)]
     restore_efficiency: bool,
+    #[serde(default)]
+    restore_memory_priority: bool,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -51,6 +54,8 @@ pub struct Status {
     pub lowered_paths: BTreeSet<PathBuf>,
     pub efficiency: bool,
     pub efficient_processes: usize,
+    pub memory_priority: bool,
+    pub low_memory_processes: usize,
     pub error: Option<String>,
 }
 
@@ -65,6 +70,8 @@ pub struct BackgroundPriority {
     changes: Vec<Change>,
     efficiency: bool,
     efficient: BTreeSet<u32>,
+    memory_priority: bool,
+    lower_memory: BTreeSet<u32>,
     error: Option<String>,
     windows_dir: PathBuf,
     desktop_session: u32,
@@ -101,6 +108,8 @@ impl BackgroundPriority {
             browsers: BTreeSet::new(),
             efficiency: false,
             efficient: BTreeSet::new(),
+            memory_priority: false,
+            lower_memory: BTreeSet::new(),
             changes: load(&dir.join("background-priority-session.json"))?,
             install_roots: [
                 "LOCALAPPDATA",
@@ -124,6 +133,7 @@ impl BackgroundPriority {
         priority.sync_profile = load(&priority.dir.join("background-sync-profile.json"))?;
         priority.browsers = load(&priority.dir.join("background-browsers.json"))?;
         priority.efficiency = load(&priority.dir.join("background-efficiency.json"))?;
+        priority.memory_priority = load(&priority.dir.join("background-memory-priority.json"))?;
         Ok(priority)
     }
 
@@ -147,12 +157,24 @@ impl BackgroundPriority {
             lowered: self.changes.len(),
             efficiency: self.efficiency,
             efficient_processes: self.efficient.len(),
+            memory_priority: self.memory_priority,
+            low_memory_processes: self.lower_memory.len(),
             lowered_paths: self
                 .changes
                 .iter()
                 .map(|change| change.path.clone())
                 .collect(),
             error: self.error.clone(),
+        }
+    }
+
+    pub fn set_memory_priority(&mut self, enabled: bool) {
+        match store(&self.dir, "background-memory-priority.json", &enabled) {
+            Ok(()) => {
+                self.memory_priority = enabled;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
         }
     }
 
@@ -407,20 +429,25 @@ impl BackgroundPriority {
         {
             return Ok(());
         }
-        let use_efficiency = self.efficiency
-            || (self.sync_profile == Some(true)
-                && SyncApp::ALL
-                    .into_iter()
-                    .any(|app| self.sync_installation(&path, app)));
+        let known_sync = SyncApp::ALL
+            .into_iter()
+            .any(|app| self.sync_installation(&path, app));
+        let use_efficiency = self.efficiency || self.sync_profile == Some(true) && known_sync;
         let restore_efficiency = use_efficiency
             && !browser
             && power_transition(handle).is_ok_and(|mode| mode == Some(EfficiencyTransition::Apply));
+        let restore_memory_priority = self.memory_priority
+            && known_sync
+            && !browser
+            && process_memory_priority(handle)
+                .is_ok_and(|priority| priority == MEMORY_PRIORITY_NORMAL);
         let mut entries = self.changes.clone();
         entries.push(Change {
             pid,
             created,
             path,
             restore_efficiency,
+            restore_memory_priority,
         });
         self.commit_changes(entries)?;
         let result = (|| {
@@ -449,17 +476,34 @@ impl BackgroundPriority {
                 .collect();
             self.commit_changes(entries)?;
         }
-        if result?
-            && restore_efficiency
-            && window_pid(unsafe { GetForegroundWindow() }) != pid
-            && power_transition(handle)? == Some(EfficiencyTransition::Apply)
-        {
-            set_efficiency(handle, PROCESS_POWER_THROTTLING_EXECUTION_SPEED)?;
-            if power_transition(handle)? == Some(EfficiencyTransition::Restore) {
-                self.efficient.insert(pid);
-            }
+        if !result? {
+            return Ok(());
         }
-        Ok(())
+        let mut base = Ok(());
+        if restore_efficiency && window_pid(unsafe { GetForegroundWindow() }) != pid {
+            base = (|| {
+                if power_transition(handle)? == Some(EfficiencyTransition::Apply) {
+                    set_efficiency(handle, PROCESS_POWER_THROTTLING_EXECUTION_SPEED)?;
+                    if power_transition(handle)? == Some(EfficiencyTransition::Restore) {
+                        self.efficient.insert(pid);
+                    }
+                }
+                Ok(())
+            })();
+        }
+        let memory = (|| {
+            if restore_memory_priority
+                && window_pid(unsafe { GetForegroundWindow() }) != pid
+                && process_memory_priority(handle)? == MEMORY_PRIORITY_NORMAL
+            {
+                set_memory_priority(handle, MEMORY_PRIORITY_BELOW_NORMAL)?;
+                if process_memory_priority(handle)? == MEMORY_PRIORITY_BELOW_NORMAL {
+                    self.lower_memory.insert(pid);
+                }
+            }
+            Ok(())
+        })();
+        base.and(memory)
     }
 
     pub fn restore_all(&mut self) {
@@ -493,6 +537,8 @@ impl BackgroundPriority {
     fn commit_changes(&mut self, changes: Vec<Change>) -> io::Result<()> {
         store(&self.dir, "background-priority-session.json", &changes)?;
         self.efficient
+            .retain(|pid| changes.iter().any(|change| change.pid == *pid));
+        self.lower_memory
             .retain(|pid| changes.iter().any(|change| change.pid == *pid));
         self.changes = changes;
         Ok(())
@@ -546,17 +592,21 @@ fn restore(change: &Change, buffer: &mut [u16]) -> io::Result<()> {
     if path != change.path || created != change.created {
         return Ok(());
     }
-    let eco = if change.restore_efficiency {
-        power_transition(handle)
-    } else {
-        Ok(None)
+    let eco = || -> io::Result<bool> {
+        Ok(change.restore_efficiency
+            && power_transition(handle)? == Some(EfficiencyTransition::Restore))
     };
-    if !eco
-        .as_ref()
-        .is_ok_and(|mode| *mode == Some(EfficiencyTransition::Restore))
+    let memory = || -> io::Result<bool> {
+        Ok(change.restore_memory_priority
+            && process_memory_priority(handle)? == MEMORY_PRIORITY_BELOW_NORMAL)
+    };
+    let eco = eco();
+    let memory = memory();
+    if !eco.as_ref().is_ok_and(|&enabled| enabled)
+        && !memory.as_ref().is_ok_and(|&enabled| enabled)
         && priority(handle)? != BELOW_NORMAL_PRIORITY_CLASS
     {
-        return eco.map(|_| ());
+        return eco.and(memory).map(|_| ());
     }
     let writable = open(change.pid, PROCESS_SET_INFORMATION)?;
     let handle = writable.as_raw_handle();
@@ -575,14 +625,57 @@ fn restore(change: &Change, buffer: &mut [u16]) -> io::Result<()> {
         Ok(())
     };
     let cpu = restore_cpu();
-    let eco = if change.restore_efficiency
-        && power_transition(handle)? == Some(EfficiencyTransition::Restore)
-    {
-        set_efficiency(handle, 0)
-    } else {
+    let eco = (|| {
+        if change.restore_efficiency
+            && power_transition(handle)? == Some(EfficiencyTransition::Restore)
+        {
+            set_efficiency(handle, 0)?;
+        }
         Ok(())
+    })();
+    let memory = (|| {
+        if change.restore_memory_priority
+            && process_memory_priority(handle)? == MEMORY_PRIORITY_BELOW_NORMAL
+        {
+            set_memory_priority(handle, MEMORY_PRIORITY_NORMAL)?;
+        }
+        Ok(())
+    })();
+    cpu.and(eco).and(memory)
+}
+
+fn process_memory_priority(handle: HANDLE) -> io::Result<u32> {
+    let mut info = MEMORY_PRIORITY_INFORMATION::default();
+    if unsafe {
+        GetProcessInformation(
+            handle,
+            ProcessMemoryPriority,
+            (&mut info as *mut MEMORY_PRIORITY_INFORMATION).cast(),
+            size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.MemoryPriority)
+}
+
+fn set_memory_priority(handle: HANDLE, priority: u32) -> io::Result<()> {
+    let info = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: priority,
     };
-    cpu.and(eco)
+    if unsafe {
+        SetProcessInformation(
+            handle,
+            ProcessMemoryPriority,
+            (&info as *const MEMORY_PRIORITY_INFORMATION).cast(),
+            size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn power_transition(

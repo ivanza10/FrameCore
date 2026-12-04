@@ -48,6 +48,19 @@ pub struct Status {
     pub background: Result<priority::Status, String>,
     pub mode: Mode,
     pub notice: Option<(String, bool)>,
+    pub last_session: Option<SessionReport>,
+    pub comparison_hold: bool,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SessionReport {
+    pub game: String,
+    pub seconds: u64,
+    pub power: bool,
+    pub cpu_processes: usize,
+    pub eco_processes: usize,
+    pub memory_processes: usize,
+    pub standby: bool,
 }
 
 pub enum Command {
@@ -59,6 +72,9 @@ pub enum Command {
     SetSyncProfile(bool),
     SetBrowsers(bool),
     SetEfficiency(bool),
+    SetMemoryPriority(bool),
+    PrepareComparison(bool),
+    EndComparison,
     SetAutomatic(bool),
     KeepPowerPlan(bool),
     AutoTrim(bool),
@@ -118,6 +134,9 @@ struct Session {
     memory_result: Option<Result<StandbyTrim, String>>,
     last_trim: Option<Instant>,
     setting_error: Option<String>,
+    session_report: Option<(Instant, SessionReport)>,
+    last_session: Option<SessionReport>,
+    comparison_hold: bool,
 }
 
 fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
@@ -151,6 +170,9 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
         memory_result: memory_setting.err().map(|error| Err(error.to_string())),
         last_trim: None,
         setting_error: setting.err().map(|err| err.to_string()),
+        session_report: None,
+        last_session: None,
+        comparison_hold: false,
     };
     let mut last_status = None;
     loop {
@@ -189,10 +211,17 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
                     session.configure_priority(|priority| priority.set_efficiency(enabled));
                 }
             }
+            Ok(Command::SetMemoryPriority(enabled)) => {
+                if session.active.is_none() {
+                    session.configure_priority(|priority| priority.set_memory_priority(enabled));
+                }
+            }
             Ok(Command::SetAutomatic(enabled)) => session.set_automatic(enabled),
             Ok(Command::KeepPowerPlan(keep)) => session.set_keep_power_plan(keep),
             Ok(Command::AutoTrim(enabled)) => session.set_auto_trim(enabled),
             Ok(Command::StartManual) => session.start_manual(),
+            Ok(Command::PrepareComparison(on)) => session.prepare_comparison(on),
+            Ok(Command::EndComparison) => session.end_comparison(),
             Ok(Command::Stop) => session.stop(),
             Err(RecvTimeoutError::Timeout) => session.check_active(),
         }
@@ -200,7 +229,7 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
 }
 
 impl Session {
-    fn status(&self) -> Status {
+    fn status(&mut self) -> Status {
         let background = self
             .priority
             .as_ref()
@@ -208,6 +237,16 @@ impl Session {
             .map_err(Clone::clone);
         let lowered = background.as_ref().is_ok_and(|status| status.lowered != 0);
         let trimmed = self.memory_result.as_ref().is_some_and(Result::is_ok);
+        if let Some((_, report)) = &mut self.session_report {
+            report.power |= self.power_active;
+            report.standby |= trimmed;
+            if let Ok(background) = &background {
+                report.cpu_processes = report.cpu_processes.max(background.lowered);
+                report.eco_processes = report.eco_processes.max(background.efficient_processes);
+                report.memory_processes =
+                    report.memory_processes.max(background.low_memory_processes);
+            }
+        }
         let pending = self.device.as_ref().is_ok_and(Booster::pending);
         let mode = match &self.active {
             Some(Run::Automatic) if self.power_active || lowered || trimmed => {
@@ -218,7 +257,7 @@ impl Session {
             }
             None if pending || lowered => Mode::RestoreRequired,
             _ if self.device.is_err() && self.priority.is_err() => Mode::Unavailable,
-            _ if self.automatic && !self.suppressed => Mode::Waiting,
+            _ if self.automatic && !self.suppressed && !self.comparison_hold => Mode::Waiting,
             _ => Mode::Off,
         };
         let notice = match &self.device {
@@ -236,6 +275,8 @@ impl Session {
             power_active: self.power_active,
             background,
             mode,
+            last_session: self.last_session.clone(),
+            comparison_hold: self.comparison_hold,
             notice: self
                 .setting_error
                 .as_ref()
@@ -324,8 +365,12 @@ impl Session {
         match state.1 {
             Ok(games) => {
                 self.detection_lost_at = None;
+                let game_closed = games.is_empty() && !self.games.is_empty();
                 self.games = games;
                 if self.games.is_empty() {
+                    if game_closed && self.comparison_hold {
+                        self.end_comparison();
+                    }
                     self.suppressed = false;
                     if matches!(
                         self.active,
@@ -355,7 +400,7 @@ impl Session {
             return;
         }
         match automatic_action(
-            self.automatic,
+            self.automatic && !self.comparison_hold,
             self.active.is_some(),
             !self.games.is_empty() && (self.detection_lost_at.is_none() || self.active.is_some()),
             self.suppressed,
@@ -368,6 +413,31 @@ impl Session {
             }
             AutomaticAction::Stop => self.stop(),
             AutomaticAction::NoChange => self.refresh_priority(),
+        }
+    }
+
+    fn prepare_comparison(&mut self, on: bool) {
+        self.comparison_hold = true;
+        if on {
+            if matches!(self.active, Some(Run::Automatic)) {
+                self.active = Some(Run::Manual {
+                    until: Instant::now() + MANUAL_LIMIT,
+                    following_games: true,
+                });
+            } else {
+                self.start_manual();
+            }
+        } else {
+            self.stop();
+        }
+    }
+
+    fn end_comparison(&mut self) {
+        if self.comparison_hold {
+            self.stop();
+            self.comparison_hold = false;
+            self.suppressed = false;
+            self.reconcile();
         }
     }
 
@@ -396,6 +466,13 @@ impl Session {
             !self.keep_power_plan && self.device.as_mut().is_ok_and(|device| device.start(game));
         if self.has_actions() {
             self.memory_result = None;
+            self.session_report = Some((
+                Instant::now(),
+                SessionReport {
+                    game: game.into(),
+                    ..Default::default()
+                },
+            ));
             self.active = Some(run);
             self.refresh_priority();
         }
@@ -445,6 +522,10 @@ impl Session {
     }
 
     fn stop(&mut self) {
+        if let Some((started, mut report)) = self.session_report.take() {
+            report.seconds = started.elapsed().as_secs();
+            self.last_session = Some(report);
+        }
         self.active = None;
         self.power_active = false;
         self.suppressed = !self.games.is_empty();
