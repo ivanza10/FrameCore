@@ -23,6 +23,8 @@ mod diagnostics;
 #[cfg(windows)]
 mod elevation;
 #[cfg(any(windows, test))]
+mod export;
+#[cfg(any(windows, test))]
 mod game_folders;
 #[cfg(windows)]
 mod game_runtime;
@@ -30,6 +32,8 @@ mod game_runtime;
 mod genres;
 #[cfg(windows)]
 mod hardware;
+#[cfg(windows)]
+mod history;
 #[cfg(windows)]
 mod maintenance;
 #[cfg(windows)]
@@ -46,6 +50,8 @@ mod priority_policy;
 mod processor_sets;
 #[cfg(windows)]
 mod ram_helper;
+#[cfg(any(windows, test))]
+mod recovery;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]

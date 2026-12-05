@@ -499,7 +499,10 @@ impl BackgroundPriority {
                     .any(|app| entry.filename.eq_ignore_ascii_case(app.filename()));
             if (protected_name(&entry.filename) && !selected_browser)
                 || focused.contains(&entry.pid)
-                || self.changes.iter().any(|change| change.pid == entry.pid)
+                || self
+                    .changes
+                    .iter()
+                    .any(|change| change.pid == entry.pid && !change.adaptive)
                 || !(selected_browser
                     || SyncApp::ALL.into_iter().any(|app| {
                         (self.sync_profile == Some(true) || self.sync_apps.contains(&app))
@@ -553,13 +556,17 @@ impl BackgroundPriority {
         let windows = watch::visible_window_processes()?;
         self.restore_where(|change| change.adaptive && windows.contains(&change.pid));
         let previous = std::mem::take(&mut self.cpu_samples);
+        let mut quiet = Vec::new();
         let mut candidates = Vec::new();
         for entry in processes.values() {
             if entry.pid == game
                 || entry.pid == shell
                 || protected_close_name(&entry.filename)
                 || windows.contains(&entry.pid)
-                || self.changes.iter().any(|change| change.pid == entry.pid)
+                || self
+                    .changes
+                    .iter()
+                    .any(|change| change.pid == entry.pid && !change.adaptive)
             {
                 continue;
             }
@@ -582,10 +589,15 @@ impl BackgroundPriority {
                 elapsed.as_nanos() / 100,
             );
             self.cpu_samples.insert(entry.pid, sample);
-            if sample.busy_intervals >= 2 {
+            if self.changes.iter().any(|change| change.pid == entry.pid) {
+                if sample.quiet_intervals >= 3 {
+                    quiet.push(entry.pid);
+                }
+            } else if sample.busy_intervals >= 2 {
                 candidates.push((delta, entry.pid, created));
             }
         }
+        self.restore_where(|change| change.adaptive && quiet.contains(&change.pid));
         candidates.sort_unstable_by(|a, b| b.cmp(a));
         for (_, pid, created) in candidates {
             if self.changes.iter().filter(|change| change.adaptive).count() >= ADAPTIVE_LIMIT {

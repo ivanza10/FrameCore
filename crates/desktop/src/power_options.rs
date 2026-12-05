@@ -180,3 +180,24 @@ pub fn set_overlay(value: u128) -> io::Result<()> {
     let set: unsafe extern "system" fn(GUID) -> u32 = unsafe { std::mem::transmute(set) };
     result(unsafe { set(GUID::from_u128(value)) })
 }
+
+pub fn restore_parking() -> io::Result<bool> {
+    let dir = catalog::data_dir()?;
+    let mut entries: Vec<ParkingOriginal> = priority::load(&dir.join(PARKING_JOURNAL))?;
+    let any = !entries.is_empty();
+    let mut errors = crate::recovery::Errors::default();
+    for index in (0..entries.len()).rev() {
+        errors.attempt("Парковка ядер", || {
+            let entry = &entries[index];
+            if parking(entry.scheme)? == 100 {
+                set_parking(entry.scheme, entry.original)?;
+                if parking(entry.scheme)? != entry.original {
+                    return Err(io::Error::other("Windows не подтвердила возврат парковки."));
+                }
+            }
+            entries.remove(index);
+            priority::store(&dir, PARKING_JOURNAL, &entries)
+        });
+    }
+    errors.finish().map(|()| any)
+}

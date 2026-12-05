@@ -230,139 +230,195 @@ impl Runtime {
         self.status.cpu_sets = false;
         self.status.laptop_performance = false;
         self.status.shooter_pointer = false;
-        if self.status.awake {
-            keep_awake(false)?;
-            self.status.awake = false;
-        }
-        if let Some(change) = &self.change {
-            restore(change)?;
-            self.record(None)?;
-        }
-        if let Some(original) = self.overlay_original {
-            if power_options::overlay()? == power_options::BEST_PERFORMANCE {
-                power_options::set_overlay(original)?;
-                if power_options::overlay()? != original {
-                    return Err(io::Error::other(
-                        "Windows не подтвердила возврат режима питания.",
-                    ));
-                }
+        let mut errors = crate::recovery::Errors::default();
+        errors.attempt("Сон и экран", || {
+            if self.status.awake {
+                keep_awake(false)?;
+                self.status.awake = false;
             }
-            priority::store(&self.dir, OVERLAY_RECOVERY, &None::<u128>)?;
-            self.overlay_original = None;
-        }
-        if let Some(original) = self.pointer_original {
-            if pointer_settings()? == [0, 0, 0] {
-                set_pointer(original)?;
-                if pointer_settings()? != original {
-                    return Err(io::Error::other(
-                        "Windows не подтвердила возврат ускорения указателя.",
-                    ));
-                }
+            Ok(())
+        });
+        errors.attempt("Процесс игры", || {
+            if let Some(mut pending) = self.change.clone() {
+                let result = restore(&mut pending);
+                let remaining = (pending.priority.is_some()
+                    || pending.speed.is_some()
+                    || pending.cpu_sets.is_some())
+                .then_some(pending);
+                self.record(remaining)?;
+                result?;
             }
-            priority::store(&self.dir, MOUSE_RECOVERY, &None::<[i32; 3]>)?;
-            self.pointer_original = None;
-        }
+            Ok(())
+        });
+        errors.attempt("Возврат питания", || {
+            if let Some(original) = self.overlay_original {
+                if power_options::overlay()? == power_options::BEST_PERFORMANCE {
+                    power_options::set_overlay(original)?;
+                    if power_options::overlay()? != original {
+                        return Err(io::Error::other(
+                            "Windows не подтвердила возврат режима питания.",
+                        ));
+                    }
+                }
+                priority::store(&self.dir, OVERLAY_RECOVERY, &None::<u128>)?;
+                self.overlay_original = None;
+            }
+            Ok(())
+        });
+        errors.attempt("Возврат указателя", || {
+            if let Some(original) = self.pointer_original {
+                if pointer_settings()? == [0, 0, 0] {
+                    set_pointer(original)?;
+                    if pointer_settings()? != original {
+                        return Err(io::Error::other(
+                            "Windows не подтвердила возврат ускорения указателя.",
+                        ));
+                    }
+                }
+                priority::store(&self.dir, MOUSE_RECOVERY, &None::<[i32; 3]>)?;
+                self.pointer_original = None;
+            }
+            Ok(())
+        });
         let Some(game) = game else {
-            return Ok(());
+            return errors.finish();
         };
         self.game = Some((game.pid, game.started));
         let (mut policy, genre) = self.settings_for(&game.executable);
         if policy.competitive_priority && genre.competitive() {
             policy.priority = Priority::High;
         }
-        if policy.shooter_pointer && genre == Genre::Shooter {
-            let original = pointer_settings()?;
-            if original[2] != 0 {
-                priority::store(&self.dir, MOUSE_RECOVERY, &Some(original))?;
-                self.pointer_original = Some(original);
-                set_pointer([0, 0, 0])?;
-                self.status.shooter_pointer = pointer_settings()? == [0, 0, 0];
+        errors.attempt("Указатель", || {
+            if self.pointer_original.is_none() && policy.shooter_pointer && genre == Genre::Shooter
+            {
+                let original = pointer_settings()?;
+                if original[2] != 0 {
+                    priority::store(&self.dir, MOUSE_RECOVERY, &Some(original))?;
+                    self.pointer_original = Some(original);
+                    set_pointer([0, 0, 0])?;
+                    self.status.shooter_pointer = pointer_settings()? == [0, 0, 0];
+                }
             }
-        }
-        if policy.keep_awake {
-            keep_awake(true)?;
-            self.status.awake = true;
-        }
-        if policy.laptop_performance && power_options::laptop() && crate::booster::ac_powered() {
-            let original = power_options::overlay()?;
-            if original != power_options::BEST_PERFORMANCE {
-                priority::store(&self.dir, OVERLAY_RECOVERY, &Some(original))?;
-                self.overlay_original = Some(original);
-                power_options::set_overlay(power_options::BEST_PERFORMANCE)?;
-                self.status.laptop_performance =
-                    power_options::overlay()? == power_options::BEST_PERFORMANCE;
+            Ok(())
+        });
+        errors.attempt("Сон и экран", || {
+            if policy.keep_awake {
+                keep_awake(true)?;
+                self.status.awake = true;
             }
-        }
-        let selected_cores = processor_sets::ids(policy.cores);
-        if policy.priority == Priority::Unchanged
-            && !policy.unrestricted_speed
-            && selected_cores.is_none()
-        {
-            return Ok(());
-        }
-        let handle = open(game.pid)?;
-        let process = handle.as_raw_handle();
-        let (image, started) = watch::identity_from_handle(process, &mut vec![0; 32_768])?;
-        if image != game.executable
-            || started != game.started
-            || crate::background_actions::foreground_pid() != game.pid
-        {
-            return Ok(());
-        }
-        let target = match policy.priority {
-            Priority::Unchanged => None,
-            Priority::AboveNormal => Some(ABOVE_NORMAL_PRIORITY_CLASS),
-            Priority::High => Some(HIGH_PRIORITY_CLASS),
-        };
-        let priority = target
-            .map(|target| get_priority(process).map(|current| (current, target)))
-            .transpose()?
-            .filter(|(current, target)| *current == NORMAL_PRIORITY_CLASS && current != target);
-        let speed = if policy.unrestricted_speed {
-            let current = get_speed(process)?;
-            let target = Speed {
-                control: current.control | SPEED,
-                state: current.state & !SPEED,
-            };
-            (current != target).then_some((current, target))
-        } else {
-            None
-        };
-        let cpu_sets = if let Some(selected) = selected_cores {
-            processor_sets::get(process)?.is_empty().then_some(selected)
-        } else {
-            None
-        };
-        if priority.is_none() && speed.is_none() && cpu_sets.is_none() {
-            return Ok(());
-        }
-        self.record(Some(Change {
-            pid: game.pid,
-            started,
-            image,
-            priority,
-            speed,
-            cpu_sets: cpu_sets.map(<[u32]>::to_vec),
-        }))?;
-        if let Some((original, target)) = priority
-            && get_priority(process)? == original
-        {
-            set_priority(process, target)?;
-            self.status.priority_changed = get_priority(process)? == target;
-        }
-        if let Some((original, target)) = speed
-            && get_speed(process)? == original
-        {
-            set_speed(process, target)?;
-            self.status.unrestricted_speed = get_speed(process)? == target;
-        }
-        if let Some(ids) = cpu_sets
-            && processor_sets::get(process)?.is_empty()
-        {
-            processor_sets::set(process, ids)?;
-            self.status.cpu_sets = processor_sets::get(process)? == ids;
-        }
-        Ok(())
+            Ok(())
+        });
+        errors.attempt("Питание ноутбука", || {
+            if self.overlay_original.is_none()
+                && policy.laptop_performance
+                && power_options::laptop()
+                && crate::booster::ac_powered()
+            {
+                let original = power_options::overlay()?;
+                if original != power_options::BEST_PERFORMANCE {
+                    priority::store(&self.dir, OVERLAY_RECOVERY, &Some(original))?;
+                    self.overlay_original = Some(original);
+                    power_options::set_overlay(power_options::BEST_PERFORMANCE)?;
+                    self.status.laptop_performance =
+                        power_options::overlay()? == power_options::BEST_PERFORMANCE;
+                }
+            }
+            Ok(())
+        });
+        errors.attempt(
+            "Настройки игрового процесса",
+            || {
+                if self.change.is_some() {
+                    return Err(io::Error::other(
+                        "Есть незавершённое восстановление процесса.",
+                    ));
+                }
+                let selected_cores = processor_sets::ids(policy.cores);
+                if policy.priority == Priority::Unchanged
+                    && !policy.unrestricted_speed
+                    && selected_cores.is_none()
+                {
+                    return Ok(());
+                }
+                let handle = open(game.pid)?;
+                let process = handle.as_raw_handle();
+                let (image, started) = watch::identity_from_handle(process, &mut vec![0; 32_768])?;
+                if image != game.executable
+                    || started != game.started
+                    || crate::background_actions::foreground_pid() != game.pid
+                {
+                    return Ok(());
+                }
+                let target = match policy.priority {
+                    Priority::Unchanged => None,
+                    Priority::AboveNormal => Some(ABOVE_NORMAL_PRIORITY_CLASS),
+                    Priority::High => Some(HIGH_PRIORITY_CLASS),
+                };
+                let mut change = Change {
+                    pid: game.pid,
+                    started,
+                    image,
+                    priority: None,
+                    speed: None,
+                    cpu_sets: None,
+                };
+                let mut process_errors = crate::recovery::Errors::default();
+                if let Some(target) = target {
+                    process_errors.attempt("Приоритет", || {
+                        let current = get_priority(process)?;
+                        if current == NORMAL_PRIORITY_CLASS && current != target {
+                            change.priority = Some((current, target));
+                            self.record(Some(change.clone()))?;
+                            if get_priority(process)? == current {
+                                set_priority(process, target)?;
+                                verify(get_priority(process)? == target)?;
+                                self.status.priority_changed = true;
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                if policy.unrestricted_speed {
+                    process_errors.attempt("Ограничение скорости", || {
+                        let current = get_speed(process)?;
+                        let target = Speed {
+                            control: current.control | SPEED,
+                            state: current.state & !SPEED,
+                        };
+                        if current != target {
+                            change.speed = Some((current, target));
+                            self.record(Some(change.clone()))?;
+                            if get_speed(process)? == current {
+                                set_speed(process, target)?;
+                                verify(get_speed(process)? == target)?;
+                                self.status.unrestricted_speed = true;
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                if let Some(ids) = selected_cores {
+                    process_errors.attempt("Выбор ядер", || {
+                        if processor_sets::get(process)?.is_empty() {
+                            change.cpu_sets = Some(ids.to_vec());
+                            self.record(Some(change.clone()))?;
+                            if processor_sets::get(process)?.is_empty() {
+                                processor_sets::set(process, ids)?;
+                                verify(processor_sets::get(process)? == ids)?;
+                                self.status.cpu_sets = true;
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                process_errors.finish()
+            },
+        );
+        errors.finish()
+    }
+
+    pub fn follows(&self, game: &watch::Session) -> bool {
+        self.game == Some((game.pid, game.started))
     }
 
     fn record(&mut self, change: Option<Change>) -> io::Result<()> {
@@ -392,33 +448,68 @@ fn open(pid: u32) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-fn restore(change: &Change) -> io::Result<()> {
+fn restore(change: &mut Change) -> io::Result<()> {
+    let clear = |change: &mut Change| {
+        change.priority = None;
+        change.speed = None;
+        change.cpu_sets = None;
+        Ok(())
+    };
     let handle = match open(change.pid) {
         Ok(handle) => handle,
-        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => return Ok(()),
+        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+            return clear(change);
+        }
         Err(error) => return Err(error),
     };
     let process = handle.as_raw_handle();
     let (image, started) = watch::identity_from_handle(process, &mut vec![0; 32_768])?;
     if started != change.started || image != change.image {
-        return Ok(());
+        return clear(change);
     }
-    if let Some((original, applied)) = change.priority
-        && get_priority(process)? == applied
-    {
-        set_priority(process, original)?;
+    let mut errors = crate::recovery::Errors::default();
+    errors.attempt("Возврат приоритета", || {
+        if let Some((original, applied)) = change.priority
+            && get_priority(process)? == applied
+        {
+            set_priority(process, original)?;
+            verify(get_priority(process)? == original)?;
+        }
+        change.priority = None;
+        Ok(())
+    });
+    errors.attempt(
+        "Возврат ограничения скорости",
+        || {
+            if let Some((original, applied)) = change.speed
+                && get_speed(process)? == applied
+            {
+                set_speed(process, original)?;
+                verify(get_speed(process)? == original)?;
+            }
+            change.speed = None;
+            Ok(())
+        },
+    );
+    errors.attempt("Возврат набора ядер", || {
+        if let Some(ids) = &change.cpu_sets
+            && processor_sets::get(process)? == *ids
+        {
+            processor_sets::set(process, &[])?;
+            verify(processor_sets::get(process)?.is_empty())?;
+        }
+        change.cpu_sets = None;
+        Ok(())
+    });
+    errors.finish()
+}
+
+fn verify(confirmed: bool) -> io::Result<()> {
+    if confirmed {
+        Ok(())
+    } else {
+        Err(io::Error::other("Windows не подтвердила изменение."))
     }
-    if let Some((original, applied)) = change.speed
-        && get_speed(process)? == applied
-    {
-        set_speed(process, original)?;
-    }
-    if let Some(ids) = &change.cpu_sets
-        && processor_sets::get(process)? == *ids
-    {
-        processor_sets::set(process, &[])?;
-    }
-    Ok(())
 }
 
 fn get_priority(process: HANDLE) -> io::Result<u32> {

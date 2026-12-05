@@ -43,3 +43,5 @@ Chrome, Яндекс Браузер, Edge, Firefox и Brave упомянуты �
 ## LeanFPS
 
 В 0.7.0 таблица жанров по имени EXE подготовлена по данным [Jamailar/LeanFPS](https://github.com/Jamailar/leanfps/tree/55f2f5703e4540d42f082ebdd0925d45cf7aa2ff) под MIT. Текст лицензии сохранён в `crates/desktop/data/LEANFPS-LICENSE.txt` и приложен к Windows-архиву. MemClean, Mem Reduct, BleachBit и WinUtil использованы как источники для изучения подходов. Их исполняемые файлы в поставку не входят.
+
+В 0.8.0 для пользовательского экспорта используется Rust zip 4.6.1 (MIT). Лицензия приложена в licenses/zip.

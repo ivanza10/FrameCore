@@ -343,3 +343,7 @@ mod tests {
         Ok(())
     }
 }
+
+pub fn executable_matches(pid: u32, path: &Path) -> bool {
+    process_identity(pid, &mut vec![0; 32_768]).is_some_and(|(image, _)| image == path)
+}

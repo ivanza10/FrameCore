@@ -710,3 +710,80 @@ pub fn game_mode_configured() -> Option<bool> {
         .flatten()
         .map(|value| value == Setting::GameMode.target())
 }
+
+pub fn restore_saved() -> String {
+    use crate::{
+        elevation::{self, Action},
+        power_options,
+    };
+    let mut lines = Vec::new();
+    let mut check = |title: &str, result: io::Result<bool>| match result {
+        Ok(true) => lines.push(format!("{title} · запись восстановления закрыта")),
+        Ok(false) => (),
+        Err(e) => lines.push(format!("{title} · не удалось вернуть: {e}")),
+    };
+    check("Парковка ядер", power_options::restore_parking());
+    check(
+        "Схема питания",
+        power_options::scheme_status().and_then(|(_, saved)| {
+            if saved {
+                power_options::change_scheme(false)?;
+            }
+            Ok(saved)
+        }),
+    );
+    for (setting, title) in [
+        (Setting::GameMode, "Игровой режим"),
+        (Setting::GameModeAllowed, "Разрешение Game Mode"),
+        (Setting::GameDvr, "Game DVR"),
+        (Setting::AppCapture, "Фоновая запись"),
+        (Setting::Windowed, "Оконные игры"),
+    ] {
+        check(
+            title,
+            (|| {
+                let entries: Vec<Original> = priority::load(&catalog::data_dir()?.join(JOURNAL))?;
+                if !entries.iter().any(|e| e.setting == setting) {
+                    return Ok(false);
+                }
+                change(&[setting], false)?;
+                Ok(true)
+            })(),
+        );
+    }
+    match catalog::data_dir().and_then(|d| priority::load::<Vec<GpuOriginal>>(&d.join(GPU_JOURNAL)))
+    {
+        Ok(entries) => {
+            for entry in entries {
+                check(
+                    "Выбор GPU игры",
+                    change_fast_gpu(std::path::Path::new(&entry.executable), false).map(|_| true),
+                );
+            }
+        }
+        Err(e) => check("Выбор GPU", Err(e)),
+    }
+    for (setting, action, title) in [
+        (Setting::Hags, Action::HagsRestore, "HAGS"),
+        (Setting::Mpo, Action::MpoRestore, "MPO"),
+    ] {
+        match machine_backup(setting).and_then(|saved| {
+            if saved.is_none() {
+                return Ok(false);
+            }
+            elevation::request(action)?;
+            Ok(true)
+        }) {
+            Ok(true) => lines.push(format!(
+                "{title} · возвращено, требуется перезагрузка Windows"
+            )),
+            Ok(false) => (),
+            Err(e) => lines.push(format!("{title} · не удалось вернуть: {e}")),
+        }
+    }
+    if lines.is_empty() {
+        "Сохранённых изменений Windows нет.".into()
+    } else {
+        lines.join("\n")
+    }
+}

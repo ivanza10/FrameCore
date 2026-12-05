@@ -16,12 +16,15 @@ pub enum Profile {
     MemoryBoost,
     MemoryTrim,
     MemoryBoth,
+    BaselineOff,
+    BaselineOn,
     QuickFrameCore,
     QuickLeanFps,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Suite {
+    Effect,
     Quick,
     Memory,
     Full,
@@ -30,6 +33,7 @@ pub enum Suite {
 impl Suite {
     pub fn profiles(self) -> &'static [Profile] {
         match self {
+            Self::Effect => &[Profile::BaselineOff, Profile::BaselineOn],
             Self::Quick => &[Profile::QuickFrameCore, Profile::QuickLeanFps],
             Self::Memory => &Profile::MEMORY,
             Self::Full => &Profile::ALL,
@@ -49,8 +53,8 @@ impl Profile {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Windows => "Windows без буста",
-            Self::FrameCore | Self::QuickFrameCore => "FrameCore",
+            Self::Windows | Self::BaselineOff => "Windows без буста",
+            Self::BaselineOn | Self::FrameCore | Self::QuickFrameCore => "FrameCore",
             Self::Cortex => "Razer Cortex",
             Self::LeanFps | Self::QuickLeanFps => "LeanFPS",
             Self::MemoryBaseline => "Без буста и очистки",
@@ -63,7 +67,11 @@ impl Profile {
     pub fn requires_framecore(self) -> bool {
         matches!(
             self,
-            Self::FrameCore | Self::QuickFrameCore | Self::MemoryBoost | Self::MemoryBoth
+            Self::BaselineOn
+                | Self::FrameCore
+                | Self::QuickFrameCore
+                | Self::MemoryBoost
+                | Self::MemoryBoth
         )
     }
 
@@ -76,7 +84,9 @@ impl Profile {
     }
 
     pub fn suite(self) -> Suite {
-        if self.memory_series() {
+        if matches!(self, Self::BaselineOff | Self::BaselineOn) {
+            Suite::Effect
+        } else if self.memory_series() {
             Suite::Memory
         } else if matches!(self, Self::QuickFrameCore | Self::QuickLeanFps) {
             Suite::Quick
@@ -95,8 +105,26 @@ pub struct Conditions {
     pub version: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionSample {
+    pub qpc: Option<i64>,
+    pub awake: bool,
+    pub priority: bool,
+    pub unrestricted_speed: bool,
+    pub cpu_sets: bool,
+    pub pointer: bool,
+    pub laptop_performance: bool,
+    pub power: bool,
+    pub lowered: usize,
+    pub closed: usize,
+    pub search_paused: bool,
+    pub trim_completed: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Run {
+    #[serde(default)]
+    pub events: Vec<ActionSample>,
     pub profile: Profile,
     pub csv: PathBuf,
     pub average_fps: f64,
@@ -134,8 +162,12 @@ pub struct FrameCoreActions {
 
 #[derive(Serialize, Deserialize)]
 pub struct Series {
-    conditions: Conditions,
-    runs: Vec<Run>,
+    #[serde(default)]
+    pub excluded: Vec<String>,
+    #[serde(default)]
+    first_profile: Option<Profile>,
+    pub conditions: Conditions,
+    pub runs: Vec<Run>,
 }
 
 pub struct Summary {
@@ -149,7 +181,9 @@ impl Series {
     pub fn suite(&self) -> Suite {
         self.runs
             .first()
-            .map_or(Suite::Full, |run| run.profile.suite())
+            .map(|run| run.profile)
+            .or(self.first_profile)
+            .map_or(Suite::Full, Profile::suite)
     }
 
     pub fn profiles(&self) -> &'static [Profile] {
@@ -178,6 +212,43 @@ impl Series {
 
     pub fn rounds(&self) -> usize {
         self.completed() / self.profiles().len()
+    }
+
+    pub fn paired(&self) -> Option<String> {
+        let profiles = self.profiles();
+        if profiles.len() != 2 {
+            return None;
+        }
+        let mut differences: Vec<f64> = self
+            .runs
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter_map(|pair| {
+                let a = pair.iter().find(|r| r.profile == profiles[0])?;
+                let b = pair.iter().find(|r| r.profile == profiles[1])?;
+                Some(b.low_fps - a.low_fps)
+            })
+            .collect();
+        if differences.is_empty() {
+            return None;
+        }
+        differences.sort_by(f64::total_cmp);
+        let n = differences.len();
+        let delta = f64::midpoint(differences[(n - 1) / 2], differences[n / 2]);
+        let range = differences[n - 1] - differences[0];
+        let verdict = if n < 3 {
+            "Предварительный результат"
+        } else if delta.abs() <= range {
+            "Разница не подтверждена"
+        } else if delta > 0.0 {
+            profiles[1].label()
+        } else {
+            profiles[0].label()
+        };
+        Some(format!(
+            "{verdict} · разница 1% low (второй режим минус первый) {delta:+.1} FPS · размах {range:.1} FPS · пар {n}"
+        ))
     }
 
     pub fn check(&self, conditions: &Conditions) -> Result<(), &'static str> {
@@ -260,6 +331,30 @@ impl Journal {
     }
 
     pub fn append(dir: &Path, name: String, conditions: Conditions, run: Run) -> io::Result<Self> {
+        Self::update(dir, |journal| {
+            journal.add(name, conditions, run).map_err(io::Error::other)
+        })
+    }
+    pub fn exclude(
+        dir: &Path,
+        name: String,
+        conditions: Conditions,
+        profile: Profile,
+        reason: &str,
+    ) -> io::Result<Self> {
+        Self::update(dir, |j| {
+            let s = j.series.entry(name).or_insert_with(|| Series {
+                conditions: conditions.clone(),
+                runs: vec![],
+                first_profile: Some(profile),
+                excluded: vec![],
+            });
+            s.check(&conditions).map_err(io::Error::other)?;
+            s.excluded.push(format!("{} · {reason}", profile.label()));
+            Ok(())
+        })
+    }
+    fn update(dir: &Path, change: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -268,9 +363,7 @@ impl Journal {
             .open(dir.join("comparison-series.lock"))?;
         lock.try_lock()?;
         let mut journal = Self::load(dir)?;
-        journal
-            .add(name, conditions, run)
-            .map_err(io::Error::other)?;
+        change(&mut journal)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(file.as_file_mut(), &journal)?;
         file.as_file().sync_all()?;
@@ -281,6 +374,8 @@ impl Journal {
     fn add(&mut self, name: String, conditions: Conditions, run: Run) -> Result<(), &'static str> {
         let series = self.series.entry(name).or_insert_with(|| Series {
             conditions: conditions.clone(),
+            excluded: Vec::new(),
+            first_profile: Some(run.profile),
             runs: Vec::new(),
         });
         series.check(&conditions)?;
@@ -332,6 +427,7 @@ mod tests {
                     name.clone(),
                     conditions.clone(),
                     Run {
+                        events: vec![],
                         profile,
                         csv: format!("{index}.csv").into(),
                         average_fps: 60.0,
@@ -376,6 +472,7 @@ mod tests {
         let name = "memory".to_owned();
         for (index, profile) in Profile::MEMORY.into_iter().enumerate() {
             let run = |trim_available_bytes| Run {
+                events: vec![],
                 profile,
                 csv: format!("memory{index}.csv").into(),
                 average_fps: 60.0,
@@ -439,6 +536,7 @@ mod tests {
                 "scene".into(),
                 conditions.clone(),
                 Run {
+                    events: vec![],
                     profile,
                     csv: format!("{index}.csv").into(),
                     average_fps: 60.0,

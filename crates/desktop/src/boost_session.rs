@@ -95,7 +95,7 @@ pub enum Command {
     AddClosingApp(String),
     RemoveClosingApp(PathBuf),
     PauseWindowsSearch(bool),
-    PrepareComparison(bool),
+    PrepareComparison(bool, bool),
     EndComparison,
     EnableRecommended,
     SetAutomatic(bool),
@@ -133,13 +133,7 @@ impl Drop for Service {
     }
 }
 
-enum Run {
-    Automatic,
-    Manual {
-        until: Instant,
-        following_games: bool,
-    },
-}
+use crate::recovery::Run;
 
 struct Session {
     runtime: Result<Runtime, String>,
@@ -171,6 +165,8 @@ struct Session {
     session_report: Option<(Instant, SessionReport)>,
     last_session: Option<SessionReport>,
     comparison_hold: bool,
+    comparison_auto_trim: bool,
+    previous_run: Option<(Option<Run>, bool)>,
     closing: Result<Apps, String>,
     search: Result<SearchPause, String>,
     extra_actions_started: bool,
@@ -226,6 +222,8 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
         session_report: None,
         last_session: None,
         comparison_hold: false,
+        comparison_auto_trim: false,
+        previous_run: None,
         closing: Apps::open().map_err(|error| error.to_string()),
         search: SearchPause::open().map_err(|error| error.to_string()),
         extra_actions_started: false,
@@ -243,6 +241,10 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
             last_status = Some(status);
         }
         let message = if session.active.is_some()
+            || session
+                .runtime
+                .as_ref()
+                .is_ok_and(|r| r.status().recovery_pending)
             || session.helper.is_some()
             || session.closing.as_ref().is_ok_and(Apps::pending)
         {
@@ -351,7 +353,9 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
                 }
             }
             Ok(Command::StartManual) => session.start_manual(),
-            Ok(Command::PrepareComparison(on)) => session.prepare_comparison(on),
+            Ok(Command::PrepareComparison(on, auto_trim)) => {
+                session.prepare_comparison(on, auto_trim)
+            }
             Ok(Command::EndComparison) => session.end_comparison(),
             Ok(Command::Stop) => session.stop(),
             Err(RecvTimeoutError::Timeout) => session.check_active(),
@@ -654,7 +658,10 @@ impl Session {
         }
     }
 
-    fn prepare_comparison(&mut self, on: bool) {
+    fn prepare_comparison(&mut self, on: bool, auto_trim: bool) {
+        self.comparison_auto_trim = auto_trim;
+        self.previous_run
+            .get_or_insert((self.active, self.suppressed));
         self.comparison_hold = true;
         if on {
             if matches!(self.active, Some(Run::Automatic)) {
@@ -674,7 +681,14 @@ impl Session {
         if self.comparison_hold {
             self.stop();
             self.comparison_hold = false;
-            self.suppressed = false;
+            if let Some((run, suppressed)) = self.previous_run.take() {
+                self.suppressed = suppressed;
+                if let Some(manual) =
+                    run.and_then(|r| r.resume_manual(Instant::now(), !self.games.is_empty()))
+                {
+                    self.start(manual, "ручной сеанс");
+                }
+            }
             self.reconcile();
         }
     }
@@ -778,6 +792,7 @@ impl Session {
                     self.games
                         .iter()
                         .find(|game| Some(game.pid) == game_in_front)
+                        .or_else(|| self.games.iter().find(|game| runtime.follows(game)))
                 })
                 .flatten();
             runtime.sync(game);
@@ -822,6 +837,12 @@ impl Session {
 
     fn check_active(&mut self) {
         self.check_helper();
+        if self.active.is_none()
+            && let Ok(rt) = &mut self.runtime
+            && rt.status().recovery_pending
+        {
+            rt.sync(None);
+        }
         if let Some(active) = &self.active {
             let expired = matches!(active, Run::Manual { until, .. } if Instant::now() >= *until);
             let detection_timeout = matches!(active, Run::Automatic)
@@ -932,7 +953,10 @@ impl Session {
     }
 
     fn check_memory_pressure(&mut self) {
-        if !self.auto_trim || !(self.can_trim || self.helper_ready) || self.memory_result.is_some()
+        if (self.comparison_hold && !self.comparison_auto_trim)
+            || !self.auto_trim
+            || !(self.can_trim || self.helper_ready)
+            || self.memory_result.is_some()
         {
             return;
         }

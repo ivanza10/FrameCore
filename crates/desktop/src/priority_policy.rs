@@ -186,6 +186,7 @@ pub struct CpuSample {
     pub created: u64,
     pub cpu_ticks: u64,
     pub busy_intervals: u8,
+    pub quiet_intervals: u8,
 }
 
 impl CpuSample {
@@ -199,13 +200,17 @@ impl CpuSample {
             created,
             cpu_ticks,
             busy_intervals: 0,
+            quiet_intervals: 0,
         };
         if let Some(previous) = previous.filter(|previous| previous.created == created)
             && let Some(delta) = cpu_ticks.checked_sub(previous.cpu_ticks)
             && wall_ticks != 0
-            && u128::from(delta) * 4 >= wall_ticks
         {
-            sample.busy_intervals = previous.busy_intervals.saturating_add(1);
+            if u128::from(delta) * 4 >= wall_ticks {
+                sample.busy_intervals = previous.busy_intervals.saturating_add(1);
+            } else if u128::from(delta) * 10 < wall_ticks {
+                sample.quiet_intervals = previous.quiet_intervals.saturating_add(1);
+            }
             return (sample, delta);
         }
         (sample, 0)

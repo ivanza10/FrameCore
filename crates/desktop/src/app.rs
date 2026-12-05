@@ -55,6 +55,8 @@ pub fn run() -> eframe::Result {
 
     let notify = make_notifier();
     let tray_status = tray.as_ref().ok().map(tray::Tray::status_handle);
+    let history = Arc::new(std::sync::Mutex::new(crate::history::History::open()));
+    let worker_history = history.clone();
     let booster = boost_session::Service::start(move |status| {
         if let Some(tray_status) = tray_status {
             use boost_session::Mode;
@@ -68,6 +70,9 @@ pub fn run() -> eframe::Result {
                 Mode::Off => tray::Indicator::Off,
             };
             tray_status.set(indicator);
+        }
+        if let Ok(mut log) = worker_history.lock() {
+            log.observe(action_sample(&status));
         }
         notify(Event::BoostStatus(Box::new(status)));
     });
@@ -122,6 +127,7 @@ pub fn run() -> eframe::Result {
     .flatten()
     .collect();
     let background = Background {
+        history,
         startup_events,
         sender,
         events,
@@ -178,6 +184,7 @@ fn scan_inventory(
 }
 
 struct Background {
+    history: Arc<std::sync::Mutex<crate::history::History>>,
     startup_events: VecDeque<Event>,
     sender: Sender<Event>,
     events: Receiver<Event>,
@@ -189,6 +196,7 @@ struct Background {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Page {
+    Testing,
     Games,
     Booster,
     System,
@@ -196,6 +204,7 @@ enum Page {
 }
 
 enum Event {
+    Export(Result<PathBuf, String>),
     Tray(tray::Action),
     Inventory(catalog::Inventory),
     Sessions(watch::State),
@@ -255,6 +264,7 @@ struct Baseline {
 }
 
 struct SeriesRun {
+    events: Vec<comparison::ActionSample>,
     name: String,
     conditions: comparison::Conditions,
     profile: comparison::Profile,
@@ -319,6 +329,13 @@ struct App {
     comparison_loaded: bool,
     comparison_name: String,
     comparison_suite: comparison::Suite,
+    armed: Option<(comparison::Profile, Instant, PathBuf)>,
+    external_confirmed: bool,
+    external_running: bool,
+    exporting: bool,
+    restore_open: bool,
+    restore_result: Option<String>,
+    history: Arc<std::sync::Mutex<crate::history::History>>,
     comparison_status: Option<(String, bool)>,
     series_run: Option<SeriesRun>,
     recorded_boost: RecordedBoost,
@@ -346,6 +363,7 @@ struct App {
 impl App {
     fn new(background: Background) -> Self {
         let Background {
+            history,
             startup_events,
             sender,
             events,
@@ -395,8 +413,15 @@ impl App {
             baseline: None,
             comparison: comparison::Journal::default(),
             comparison_loaded: false,
-            comparison_name: format!("FrameCore и LeanFPS · {}", env!("CARGO_PKG_VERSION")),
-            comparison_suite: comparison::Suite::Quick,
+            comparison_name: String::new(),
+            comparison_suite: comparison::Suite::Effect,
+            armed: None,
+            external_confirmed: false,
+            external_running: false,
+            exporting: false,
+            restore_open: false,
+            restore_result: None,
+            history,
             comparison_status: None,
             series_run: None,
             recorded_boost: RecordedBoost::Unknown,
@@ -512,7 +537,7 @@ impl App {
             return;
         };
         let Some(presentmon) = catalog::exe_path(&self.presentmon) else {
-            self.error = Some("Не найден файл для записи FPS. Укажите путь в разделе «Игры и FPS» → «Дополнительные настройки замера».".into());
+            self.error = Some("Не найден файл для записи FPS. Укажите путь в разделе «Тестирование» → «Разовый замер и путь к PresentMon».".into());
             return;
         };
         if executable == presentmon {
@@ -573,7 +598,7 @@ impl App {
             .boost_status
             .as_ref()
             .ok_or("Дождитесь статуса Booster.")?;
-        if status.auto_trim && (status.can_trim || status.helper_ready) {
+        if !status.comparison_hold && status.auto_trim && (status.can_trim || status.helper_ready) {
             return Err("Перед серией отключите автоочистку во вкладке «Ускорение». Серия сама управляет очисткой по сценарию прогона.".into());
         }
         if profile.requires_framecore() {
@@ -677,6 +702,7 @@ impl App {
             }
         }
         Ok(SeriesRun {
+            events: vec![action_sample(status)],
             name,
             conditions,
             profile,
@@ -694,7 +720,7 @@ impl App {
         } else {
             RecordedBoost::Off
         };
-        let duration = result.capture.duration_seconds();
+        result.capture.validate_run(run.conditions.seconds)?;
         if self.recorded_boost != expected {
             return Err(
                 "Состояние Booster изменилось. Прогон не добавлен в серию, CSV сохранён.".into(),
@@ -702,7 +728,6 @@ impl App {
         }
         if result.cancelled
             || result.executable != run.conditions.executable
-            || (duration - run.conditions.seconds as f64).abs() > 5.0
             || (run.conditions.diagnostics && !matches!(&result.diagnostics, Some(Ok(_))))
         {
             return Err(
@@ -731,6 +756,7 @@ impl App {
             run.name,
             run.conditions,
             comparison::Run {
+                events: run.events,
                 profile: run.profile,
                 csv: result.csv.clone(),
                 average_fps: result.capture.average_fps,
@@ -922,14 +948,14 @@ impl App {
         ComboBox::from_id_salt("duration")
             .selected_text(format!("{} секунд", self.seconds))
             .show_ui(ui, |ui| {
-                for seconds in [30, 60, 120] {
+                for seconds in [60, 90, 120] {
                     ui.selectable_value(&mut self.seconds, seconds, format!("{seconds} секунд"));
                 }
             });
     }
 
     fn games(&mut self, ui: &mut Ui) {
-        design::title(ui, "Игры и FPS", false);
+        design::title(ui, "Игры", false);
         match &self.sessions {
             None => {
                 ui.weak("Проверяем, какие игры запущены…");
@@ -950,50 +976,92 @@ impl App {
             }
         }
         ui.add_space(16.0);
-        design::sheet(ui, |ui| {
-            design::section_title(ui, "Замер во время игры");
-            ui.add_space(5.0);
-            let recording = self.started.is_some();
-            ui.add_enabled_ui(!recording, |ui| {
-                if let Some(session) = self.automatic_recording_target() {
-                    ui.label(format!("{} · {} с", session.name, self.seconds));
-                } else if let Some(game) = self.selected.and_then(|i| self.games.get(i)) {
-                    ui.label(format!("{} · {} с", game.name, self.seconds));
-                } else if self.manual_target {
-                    ui.label(format!("Игра по указанному EXE · {} с", self.seconds));
-                } else {
-                    ui.weak("Запусти игру или выбери её в параметрах замера.");
+        self.discovery_settings(ui);
+    }
+
+    fn testing(&mut self, ui: &mut Ui) {
+        design::title(ui, "Тестирование", false);
+        if self.external_running && self.armed.is_none() && self.started.is_none() {
+            ui.label("Проверка LeanFPS завершена или прервана. FrameCore приостановлен.");
+            if ui
+                .button("Я выключил LeanFPS · вернуть режим FrameCore")
+                .clicked()
+            {
+                self.external_running = false;
+                self.cancel_preparation();
+            }
+            return;
+        }
+        if self.armed.is_some() {
+            ui.label("Режим готовится. Вернитесь в игру. Запись начнётся после обнаружения игрового окна и подтверждения режима.");
+            if ui.button("Отменить подготовку").clicked() {
+                self.cancel_preparation();
+            }
+        } else {
+            ui.add_enabled_ui(self.started.is_none(), |ui| {
+                self.benchmark_target(ui);
+                if self.manual_target {
+                    ui.text_edit_singleline(&mut self.executable);
                 }
-                if ui
-                    .add(design::primary("Записать FPS и нагрузку ПК"))
-                    .clicked()
-                {
-                    self.comparison_status = None;
-                    self.start(ui.ctx(), None, true);
-                }
-                ui.weak("Время кадра, процессор, видеокарта, память и диск.");
-                ui.collapsing("Параметры замера", |ui| {
-                    self.benchmark_target(ui);
-                    if self.manual_target {
-                        ui.label("Путь к файлу игры");
-                        if ui
-                            .add(
-                                TextEdit::singleline(&mut self.executable)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text(r"D:\Games\Game.exe"),
-                            )
-                            .changed()
-                        {
-                            self.error = None;
-                        }
+                self.benchmark_duration(ui);
+            });
+            if let Some(game) = self.automatic_recording_target() {
+                ui.label(format!("Распознана игра · {}", game.name));
+            }
+            self.comparison_ui(ui);
+        }
+        ui.collapsing("Разовый замер и путь к PresentMon", |ui| {
+            ui.add_enabled(
+                self.armed.is_none() && self.started.is_none(),
+                TextEdit::singleline(&mut self.presentmon),
+            );
+            design::sheet(ui, |ui| {
+                design::section_title(ui, "Замер во время игры");
+                ui.add_space(5.0);
+                let recording = self.started.is_some() || self.armed.is_some();
+                ui.add_enabled_ui(!recording, |ui| {
+                    if let Some(session) = self.automatic_recording_target() {
+                        ui.label(format!("{} · {} с", session.name, self.seconds));
+                    } else if let Some(game) = self.selected.and_then(|i| self.games.get(i)) {
+                        ui.label(format!("{} · {} с", game.name, self.seconds));
+                    } else if self.manual_target {
+                        ui.label(format!("Игра по указанному EXE · {} с", self.seconds));
+                    } else {
+                        ui.weak("Запусти игру или выбери её в параметрах замера.");
                     }
-                    self.benchmark_duration(ui);
-                    if ui.button("Записать только FPS").clicked() {
+                    if ui
+                        .add(design::primary("Записать FPS и нагрузку ПК"))
+                        .clicked()
+                    {
                         self.comparison_status = None;
-                        self.start(ui.ctx(), None, false);
+                        self.start(ui.ctx(), None, true);
                     }
+                    ui.weak("Время кадра, процессор, видеокарта, память и диск.");
+                    ui.collapsing("Параметры замера", |ui| {
+                        self.benchmark_target(ui);
+                        if self.manual_target {
+                            ui.label("Путь к файлу игры");
+                            if ui
+                                .add(
+                                    TextEdit::singleline(&mut self.executable)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(r"D:\Games\Game.exe"),
+                                )
+                                .changed()
+                            {
+                                self.error = None;
+                            }
+                        }
+                        self.benchmark_duration(ui);
+                        if ui.button("Записать только FPS").clicked() {
+                            self.comparison_status = None;
+                            self.start(ui.ctx(), None, false);
+                        }
+                    });
                 });
             });
+        });
+        design::sheet(ui, |ui| {
             if let Some(started) = self.started {
                 let seconds = started.elapsed().as_secs_f32();
                 let stopping = self.cancel.load(Ordering::Relaxed);
@@ -1066,44 +1134,18 @@ impl App {
                 }
             },
         );
-        design::row(
-            ui,
-            "Дополнительные настройки игр и тестов",
-            "",
-            false,
-            |ui| {
-                design::row(
-                    ui,
-                    "Поиск и автообнаружение игр",
-                    "Папки и ручные записи",
-                    false,
-                    |ui| self.discovery_settings(ui),
-                );
-                design::row(
-                    ui,
-                    "Дополнительные настройки замера",
-                    "PresentMon",
-                    false,
-                    |ui| {
-                        ui.label("Путь к PresentMon");
-                        ui.add_enabled(
-                            self.started.is_none(),
-                            TextEdit::singleline(&mut self.presentmon).desired_width(f32::INFINITY),
-                        );
-                        ui.weak("FPS и время кадра сохраняются в CSV. Показатели ПК сохраняются отдельно.");
-                    },
-                );
-                design::row(
-                    ui,
-                    "Серии и эксперименты",
-                    "",
-                    false,
-                    |ui| {
-                        self.comparison_ui(ui);
-                    },
-                );
-            },
-        );
+    }
+
+    fn cancel_preparation(&mut self) {
+        self.armed = None;
+        self.external_confirmed = false;
+        if self.external_running {
+            return;
+        }
+        let _ = self
+            .booster
+            .input
+            .send(boost_session::Command::EndComparison);
     }
 
     fn comparison_ui(&mut self, ui: &mut Ui) {
@@ -1125,25 +1167,27 @@ impl App {
                 let before = self.comparison_suite;
                 ui.selectable_value(
                     &mut self.comparison_suite,
+                    Suite::Effect,
+                    "Проверить эффект FrameCore",
+                );
+                ui.selectable_value(
+                    &mut self.comparison_suite,
                     Suite::Quick,
-                    "FrameCore и LeanFPS",
+                    "Сравнить с LeanFPS",
                 );
                 ui.selectable_value(
                     &mut self.comparison_suite,
                     Suite::Memory,
-                    "Буст × очистка RAM",
+                    "Проверить очистку RAM",
                 );
-                ui.selectable_value(&mut self.comparison_suite, Suite::Full, "Четыре режима");
+
                 if before != self.comparison_suite {
-                    self.comparison_name = if self.comparison_suite == Suite::Quick {
-                        format!("FrameCore и LeanFPS · {}", env!("CARGO_PKG_VERSION"))
-                    } else {
-                        String::new()
-                    };
+                    self.comparison_name.clear();
+                    self.external_confirmed = false;
                     self.comparison_status = None;
                 }
             });
-            ui.label("Название серии");
+            ui.label("Карта и сцена · это название войдёт в отчёт");
             ui.add(
                 TextEdit::singleline(&mut self.comparison_name)
                     .char_limit(120)
@@ -1174,8 +1218,11 @@ impl App {
             }
         });
         match self.comparison_suite {
+            Suite::Effect => {
+                ui.label("Дважды пройдите один маршрут. Сначала обычный игровой сеанс, затем с FrameCore.");
+            }
             Suite::Quick => {
-                ui.label("Запишите один маршрут дважды: с FrameCore и с LeanFPS. Нагрузка ПК запишется в обоих прогонах.");
+                ui.label("Запишите один маршрут дважды: с FrameCore и с LeanFPS.");
                 ui.weak("Для первичной оценки достаточно двух прогонов. Следующий раунд меняет порядок. Сохраняйте настройки игры, карты и фона.");
             }
             Suite::Memory => {
@@ -1193,6 +1240,18 @@ impl App {
                 );
             }
         }
+        ui.weak("Сохраните одинаковыми графику, лимит FPS, фоновые вкладки и постоянные настройки Windows. В Tarkov PvE повторите разогретый маршрут от одного ориентира до другого. Для более стабильной сцены подойдёт реплей Dota 2.");
+        if self.comparison_suite != Suite::Memory {
+            ui.add_enabled(
+                self.started.is_none(),
+                egui::Checkbox::new(
+                    &mut self.comparison_with_load,
+                    "Записать нагрузку ПК и расход памяти",
+                ),
+            );
+        } else {
+            ui.weak("Очищенный кэш нельзя вернуть. Разогрейте сцену заново перед каждым прогоном.");
+        }
         if !self.comparison_name.trim().is_empty() {
             let series = self
                 .comparison
@@ -1205,65 +1264,64 @@ impl App {
                 profile.label(),
                 completed / self.comparison_suite.profiles().len() + 1
             ));
-            ui.weak(match profile {
-                Profile::Windows => "Выключите буст во всех трёх приложениях и верните обычную схему питания Windows.",
-                Profile::FrameCore | Profile::QuickFrameCore => "Выключите буст Cortex и LeanFPS, затем включите Booster FrameCore.",
-                Profile::Cortex => "Оставьте включённым только буст Razer Cortex.",
-                Profile::LeanFps | Profile::QuickLeanFps => "Оставьте включённым только буст LeanFPS.",
-                Profile::MemoryBaseline | Profile::MemoryTrim => "Остановите Booster и отключите автоускорение FrameCore. Cortex и LeanFPS тоже должны быть выключены.",
-                Profile::MemoryBoost | Profile::MemoryBoth => "Включите Booster FrameCore. Cortex и LeanFPS должны быть выключены.",
+            let external = matches!(profile, Profile::QuickLeanFps | Profile::LeanFps);
+            let paused = self.boost_status.as_ref().is_some_and(|s| {
+                s.comparison_hold && !s.running && s.mode == boost_session::Mode::Off
             });
-            if self.comparison_suite == Suite::Quick {
-                let wants_boost = profile.requires_framecore();
-                let prepared = self.boost_status.as_ref().is_some_and(|status| {
-                    status.comparison_hold
-                        && if wants_boost {
-                            status.mode.active()
-                        } else {
-                            !status.running
-                                && matches!(
-                                    status.mode,
-                                    boost_session::Mode::Off | boost_session::Mode::Waiting
-                                )
-                        }
-                });
-                if !prepared
-                    && ui
-                        .add_enabled(
-                            self.started.is_none(),
-                            egui::Button::new(if wants_boost {
-                                "Включить FrameCore для прогона"
-                            } else {
-                                "Приостановить FrameCore для прогона LeanFPS"
-                            }),
-                        )
-                        .clicked()
+            if external && !paused {
+                if ui
+                    .button("Приостановить FrameCore перед включением LeanFPS")
+                    .clicked()
                 {
                     let _ = self
                         .booster
                         .input
-                        .send(boost_session::Command::PrepareComparison(wants_boost));
+                        .send(boost_session::Command::PrepareComparison(false, false));
                 }
+                ui.weak("Включайте LeanFPS после подтверждения паузы FrameCore.");
             }
+            ui.add_enabled(
+                self.started.is_none() && (!external || paused),
+                egui::Checkbox::new(
+                    &mut self.external_confirmed,
+                    if external {
+                        "Я включил LeanFPS. Другие внешние бустеры выключены"
+                    } else {
+                        "Внешние бустеры выключены"
+                    },
+                ),
+            );
             if ui
                 .add_enabled(
-                    self.started.is_none(),
-                    egui::Button::new("Записать прогон серии"),
+                    self.started.is_none() && self.external_confirmed && (!external || paused),
+                    design::primary("Подготовить режим и начать замер"),
                 )
                 .clicked()
             {
-                self.comparison_status = None;
-                self.error = None;
-                self.start(
-                    ui.ctx(),
-                    Some(profile),
-                    self.comparison_suite == Suite::Quick || self.comparison_with_load,
-                );
-                if self.comparison_status.is_none()
-                    && self.started.is_none()
-                    && let Some(error) = &self.error
-                {
-                    self.comparison_status = Some((error.clone(), true));
+                let target = self
+                    .automatic_recording_target()
+                    .map(|g| g.executable.clone())
+                    .or_else(|| catalog::exe_path(&self.executable));
+                if let Some(target) = target {
+                    let Ok(target) = target.canonicalize() else {
+                        self.error = Some("EXE игры больше недоступен.".into());
+                        return;
+                    };
+                    self.external_running = external;
+                    self.armed = Some((profile, Instant::now(), target));
+                    self.external_confirmed = false;
+                    self.comparison_status = None;
+                    let _ = self
+                        .booster
+                        .input
+                        .send(boost_session::Command::PrepareComparison(
+                            profile.requires_framecore(),
+                            !profile.memory_series() && profile.requires_framecore(),
+                        ));
+                    ui.ctx().request_repaint();
+                } else {
+                    self.comparison_status =
+                        Some(("Запустите игру или выберите её EXE.".into(), true));
                 }
             }
             if let Some(series) = self.comparison.get(self.comparison_name.trim()) {
@@ -1272,6 +1330,34 @@ impl App {
                     series.completed(),
                     series.rounds()
                 ));
+                if let Some(verdict) = series.paired() {
+                    ui.label(verdict);
+                }
+                ui.weak(format!("В архив войдут report.txt, series.json, {} CSV{} и название сцены. Из диагностики исключаются пути и имена процессов.",series.completed(),if series.conditions.diagnostics {" и системные JSON"}else{""}));
+                if ui
+                    .add_enabled(
+                        !self.exporting && self.started.is_none(),
+                        egui::Button::new("Сохранить ZIP для анализа"),
+                    )
+                    .clicked()
+                {
+                    let scene = self.comparison_name.trim().to_owned();
+                    let sender = self.sender.clone();
+                    let ctx = ui.ctx().clone();
+                    self.exporting = true;
+                    thread::spawn(move || {
+                        let outcome = catalog::data_dir()
+                            .and_then(|dir| {
+                                let journal = comparison::Journal::load(&dir)?;
+                                let series = journal
+                                    .get(&scene)
+                                    .ok_or_else(|| std::io::Error::other("Серия отсутствует"))?;
+                                crate::export::save(&dir, series, &scene)
+                            })
+                            .map_err(|e| e.to_string());
+                        post(&sender, &ctx, Event::Export(outcome));
+                    });
+                }
                 if series.suite() == self.comparison_suite
                     && series.rounds() >= series.minimum_rounds()
                 {
@@ -1316,10 +1402,11 @@ impl App {
                 ui.label(message);
             }
         }
-        if self
-            .boost_status
-            .as_ref()
-            .is_some_and(|status| status.comparison_hold)
+        if !self.external_running
+            && self
+                .boost_status
+                .as_ref()
+                .is_some_and(|status| status.comparison_hold)
             && ui
                 .add_enabled(
                     self.started.is_none(),
@@ -1331,6 +1418,7 @@ impl App {
                 .booster
                 .input
                 .send(boost_session::Command::EndComparison);
+            self.external_confirmed = false;
         }
     }
 
@@ -1511,7 +1599,7 @@ impl App {
                 let label = if restore {
                     "Восстановить настройки"
                 } else if comparison_hold {
-                    "Вернуть обычный режим"
+                    "Открыть тестирование"
                 } else if automatic {
                     "Выключить автоускорение"
                 } else if recommended {
@@ -1530,7 +1618,7 @@ impl App {
                     if restore {
                         let _ = self.booster.input.send(Command::Stop);
                     } else if comparison_hold {
-                        let _ = self.booster.input.send(Command::EndComparison);
+                        self.page = Page::Testing;
                     } else {
                         if !automatic
                             && self.tray.is_ok()
@@ -1617,6 +1705,16 @@ impl App {
                 design::section_title(ui, "Состояние сеанса");
                 ui.add_space(5.0);
                 design::status(ui, text, color, filled);
+                if let Some((_, Ok(games))) = &self.sessions {
+                    for game in games {
+                        ui.label(&game.name);
+                    }
+                }
+                ui.weak(if matches!(startup, Ok(background::Startup::ThisCopy)) {
+                    "Автозапуск с Windows включён"
+                } else {
+                    "Автозапуск этой копии не подтверждён"
+                });
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(5.0);
@@ -1832,6 +1930,44 @@ impl App {
                 self.booster_options(ui, startup);
             },
         );
+        ui.collapsing("История действий за 7 дней", |ui| {
+            if let Ok(mut history) = self.history.lock() {
+                history.show(ui);
+            }
+        });
+        if ui
+            .add_enabled(
+                self.started.is_none() && self.armed.is_none(),
+                egui::Button::new("Восстановить изменения FrameCore"),
+            )
+            .clicked()
+        {
+            self.restore_open = true;
+        }
+        if self.restore_open {
+            ui.label("Сеанс: приоритеты, сон и экран, питание, фоновые задачи и указатель. Постоянные изменения: питание и парковка ядер, настройки игр Windows, GPU, HAGS и MPO. Для системных параметров Windows запросит права.");
+            if ui.button("Вернуть настройки игрового сеанса").clicked()
+            {
+                let _ = self.booster.input.send(Command::Stop);
+                self.restore_open = false;
+            }
+            if ui
+                .add_enabled(
+                    !running && !restore && self.started.is_none(),
+                    egui::Button::new("Подтверждаю возврат постоянных настроек"),
+                )
+                .clicked()
+            {
+                self.restore_result = Some(crate::windows_tuning::restore_saved());
+                self.restore_open = false;
+            }
+            if ui.button("Отмена").clicked() {
+                self.restore_open = false;
+            }
+        }
+        if let Some(result) = &self.restore_result {
+            ui.label(result);
+        }
     }
 
     fn booster_options(
@@ -2527,6 +2663,9 @@ impl App {
     fn can_install_update(&self) -> bool {
         self.started.is_none()
             && !self.memory_pending
+            && !self.exporting
+            && self.armed.is_none()
+            && !self.external_running
             && matches!(&self.sessions, Some((_, Ok(games))) if games.is_empty())
             && self.boost_status.as_ref().is_some_and(|status| {
                 !status.running && status.mode != boost_session::Mode::RestoreRequired
@@ -2624,7 +2763,7 @@ impl App {
             if self.sample_pending {
                 ui.spinner();
             }
-            ui.weak("Разовый снимок. Для записи во время игры откройте «Игры и FPS».");
+            ui.weak("Разовый снимок. Для записи во время игры откройте «Тестирование».");
         });
         ui.add_space(16.0);
         if let (Some(Ok(hw)), Some(usage)) = (&self.hardware, &self.usage) {
@@ -2901,6 +3040,18 @@ impl eframe::App for App {
                     if self.started.is_some() && (self.recorded_boost != mode || power_changed) {
                         self.recorded_boost = RecordedBoost::Mixed;
                     }
+                    let sample = action_sample(&status);
+                    if let Some(run) = &mut self.series_run
+                        && let Some(previous) = run.events.last()
+                        && previous
+                            != &(comparison::ActionSample {
+                                qpc: previous.qpc,
+                                ..sample.clone()
+                            })
+                    {
+                        run.events.push(sample.clone());
+                    }
+
                     self.boost_status = Some(*status);
                 }
                 Event::MemorySnapshot(before, result) => {
@@ -2948,8 +3099,23 @@ impl eframe::App for App {
                     update_prepared = matches!(status, update::Status::Ready(_));
                     self.update_status = status;
                 }
+                Event::Export(result) => {
+                    self.exporting = false;
+                    self.comparison_status = Some(match result {
+                        Ok(path) => (format!("Архив сохранён: {}", path.display()), false),
+                        Err(e) => (e, true),
+                    });
+                }
                 Event::Benchmark(result) => {
+                    if self.series_run.is_some() {
+                        self.cancel_preparation();
+                    }
+
                     self.started = None;
+                    let excluded = self
+                        .series_run
+                        .as_ref()
+                        .map(|r| (r.name.clone(), r.profile, r.conditions.clone()));
                     let run = self.series_run.take();
                     match result {
                         Ok(result) => {
@@ -2969,7 +3135,59 @@ impl eframe::App for App {
                             self.error = Some(error);
                         }
                     }
+                    if let Some((name, profile, conditions)) = excluded
+                        && let Some((reason, true)) = &self.comparison_status
+                    {
+                        let category = if reason.contains("останов") {
+                            "Прогон остановлен"
+                        } else if reason.contains("цепоч") || reason.contains("меток") {
+                            "Ошибка временных меток или цепочки кадров"
+                        } else if reason.contains("Booster") {
+                            "Изменилось состояние бустера"
+                        } else if reason.contains("неполный") {
+                            "Неполная длительность или отсутствует диагностика"
+                        } else {
+                            "Не удалось подтвердить захват или действие"
+                        };
+                        match catalog::data_dir().and_then(|d| {
+                            comparison::Journal::exclude(&d, name, conditions, profile, category)
+                        }) {
+                            Ok(j) => self.comparison = j,
+                            Err(e) => {
+                                self.error = Some(format!("Не удалось сохранить исключение: {e}"))
+                            }
+                        }
+                    }
                 }
+            }
+        }
+        if let Some((profile, since, target)) = self.armed.clone() {
+            let foreground = crate::background_actions::foreground_pid();
+            let ready = self.boost_status.as_ref().is_some_and(|s| {
+                s.comparison_hold
+                    && if profile.requires_framecore() {
+                        s.mode.active()
+                    } else {
+                        !s.running
+                            && matches!(
+                                s.mode,
+                                boost_session::Mode::Off | boost_session::Mode::Waiting
+                            )
+                    }
+            });
+            let in_game = matches!(&self.sessions,Some((_,Ok(games))) if games.iter().any(|g|g.executable==target && g.pid==foreground))
+                || crate::watch::executable_matches(foreground, &target);
+            if ready && in_game {
+                self.armed = None;
+                self.start(ctx, Some(profile), self.comparison_with_load);
+                if self.started.is_none() {
+                    self.cancel_preparation();
+                }
+            } else if since.elapsed() > Duration::from_secs(60) {
+                self.cancel_preparation();
+                self.comparison_status=Some(("За минуту не подтверждены игровое окно и запрошенный режим. Предыдущий режим восстановлен.".into(),true));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(300));
             }
         }
         if update_prepared && !self.exit_requested && self.can_install_update() {
@@ -3007,10 +3225,11 @@ impl eframe::App for App {
         self.backdrop.paint(ui);
         design::navigation(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let tab_width = (ui.available_width() - 18.0) / 4.0;
+            let tab_width = (ui.available_width() - 24.0) / 5.0;
             for (page, title) in [
                 (Page::Booster, "Ускорение"),
-                (Page::Games, "Игры и FPS"),
+                (Page::Games, "Игры"),
+                (Page::Testing, "Тестирование"),
                 (Page::System, "Система"),
                 (Page::Maintenance, "Обслуживание"),
             ] {
@@ -3054,6 +3273,7 @@ impl eframe::App for App {
                                 self.page = Page::System;
                             }
                             match self.page {
+                                Page::Testing=>self.testing(ui),
                                 Page::Games => self.games(ui),
                                 Page::Booster => self.booster(ui),
                                 Page::System => self.system(ui),
@@ -3219,6 +3439,16 @@ fn show_result(ui: &mut Ui, result: &capture::Benchmark) {
             ui.label(format!("{label} · {value}"));
         }
     }
+    ui.label(format!(
+        "p99 · {:.2} мс     Кадры ≥50 / ≥100 мс в минуту · {:.1} / {:.1}",
+        data.p99_ms,
+        data.slow_frames_per_minute(),
+        data.severe_per_minute
+    ));
+    ui.weak("Интервалы между отправками кадра (Present). Время показа на мониторе может отличаться. Low = 1000 / среднее время худшего 1% или 0,1% кадров.");
+    if let Some(reason) = &data.quality_warning {
+        ui.colored_label(ui.visuals().warn_fg_color, reason);
+    }
     design::frame_times(ui, &data.frames_ms);
     ui.collapsing("Расширенные метрики", |ui| {
         ui.label(format!(
@@ -3242,4 +3472,22 @@ fn show_result(ui: &mut Ui, result: &capture::Benchmark) {
             .wrap()
             .selectable(true),
     );
+}
+
+fn action_sample(status: &boost_session::Status) -> comparison::ActionSample {
+    let rt = status.runtime.as_ref().ok();
+    comparison::ActionSample {
+        qpc: crate::diagnostics::qpc().ok(),
+        awake: rt.is_some_and(|r| r.awake),
+        priority: rt.is_some_and(|r| r.priority_changed),
+        unrestricted_speed: rt.is_some_and(|r| r.unrestricted_speed),
+        cpu_sets: rt.is_some_and(|r| r.cpu_sets),
+        pointer: rt.is_some_and(|r| r.shooter_pointer),
+        laptop_performance: rt.is_some_and(|r| r.laptop_performance),
+        power: status.power_active,
+        lowered: status.background.as_ref().map_or(0, |b| b.lowered),
+        closed: status.closing.as_ref().map_or(0, |a| a.closed.len()),
+        search_paused: status.search.as_ref().is_ok_and(|s| s.stopped),
+        trim_completed: matches!(status.memory_result, Some(Ok(_))),
+    }
 }

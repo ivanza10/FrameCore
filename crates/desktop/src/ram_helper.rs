@@ -24,6 +24,8 @@ struct Events {
     ready: OwnedHandle,
     reply: OwnedHandle,
     success: OwnedHandle,
+    denied: OwnedHandle,
+    small: OwnedHandle,
     stop: OwnedHandle,
 }
 
@@ -63,6 +65,8 @@ impl Events {
             ready: handle("ready", true)?,
             reply: handle("reply", false)?,
             success: handle("ok", false)?,
+            denied: handle("denied", false)?,
+            small: handle("small", false)?,
             stop: handle("stop", true)?,
         })
     }
@@ -83,7 +87,7 @@ fn signaled(event: &OwnedHandle) -> bool {
 pub struct Helper {
     events: Events,
     exit: Receiver<io::Result<()>>,
-    previous: Option<(Instant, Option<u64>)>,
+    previous: Option<(Instant, Option<u64>, Option<i64>)>,
 }
 
 impl Helper {
@@ -144,14 +148,22 @@ impl Helper {
         }
         let before = diagnostics::memory().map(|value| value.available_bytes);
         signal(&self.events.request)?;
-        self.previous = Some((Instant::now(), before));
+        self.previous = Some((Instant::now(), before, diagnostics::qpc().ok()));
         Ok(())
     }
 
     pub fn result(&mut self) -> Option<Result<memory_check::StandbyTrim, String>> {
-        let (started, before) = self.previous?;
+        let (started, before, qpc) = self.previous?;
         if signaled(&self.events.reply) {
             self.previous = None;
+            if signaled(&self.events.denied) {
+                return Some(Err("Windows отказала в очистке кэша.".into()));
+            }
+            if signaled(&self.events.small) {
+                return Some(Err(
+                    "Очистка пропущена: кэша мало либо его размер не подтверждён.".into(),
+                ));
+            }
             if !signaled(&self.events.success) {
                 return Some(Err(
                     "Помощник пропустил очистку: давление памяти или объём кэша изменились.".into(),
@@ -160,8 +172,8 @@ impl Helper {
             return Some(Ok(memory_check::StandbyTrim {
                 available_before_bytes: before,
                 available_after_bytes: diagnostics::memory().map(|value| value.available_bytes),
-                before_qpc: None,
-                after_qpc: None,
+                before_qpc: qpc,
+                after_qpc: diagnostics::qpc().ok(),
             }));
         }
         if started.elapsed() > Duration::from_secs(15) {
@@ -238,13 +250,16 @@ fn run(pid: u32, nonce: &str) -> io::Result<()> {
             return Ok(());
         }
         let elapsed = last_attempt.is_none_or(|attempt| attempt.elapsed() >= COOLDOWN);
-        if elapsed
-            && memory_check::windows_low_memory() == Some(true)
-            && memory_check::standby_eligible() == Some(true)
-        {
-            last_attempt = Some(Instant::now());
-            if memory_check::trim_low_priority_standby().is_ok() {
-                signal(&channel.success)?;
+        if elapsed && memory_check::windows_low_memory() == Some(true) {
+            if memory_check::standby_eligible() != Some(true) {
+                signal(&channel.small)?;
+            } else {
+                last_attempt = Some(Instant::now());
+                signal(if memory_check::trim_low_priority_standby().is_ok() {
+                    &channel.success
+                } else {
+                    &channel.denied
+                })?;
             }
         }
         signal(&channel.reply)?;

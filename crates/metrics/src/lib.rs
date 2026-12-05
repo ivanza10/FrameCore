@@ -8,6 +8,9 @@ pub struct Capture {
     pub average_fps: f64,
     pub low_1_fps: Option<f64>,
     pub low_01_fps: Option<f64>,
+    pub p99_ms: f64,
+    pub severe_per_minute: f64,
+    pub quality_warning: Option<String>,
     pub slow_frames: usize,
     pub slow_frames_ms: f64,
 }
@@ -15,6 +18,16 @@ pub struct Capture {
 impl Capture {
     pub fn duration_seconds(&self) -> f64 {
         self.frames_ms.iter().sum::<f64>() / 1000.0
+    }
+
+    pub fn validate_run(&self, seconds: u64) -> Result<(), String> {
+        if let Some(warning) = &self.quality_warning {
+            return Err(warning.clone());
+        }
+        if (self.duration_seconds() - seconds as f64).abs() > 5. || self.low_1_fps.is_none() {
+            return Err("Недостаточная длительность или число кадров для сравнения.".into());
+        }
+        Ok(())
     }
 
     pub fn slow_frames_per_minute(&self) -> f64 {
@@ -39,6 +52,11 @@ pub fn read_capture(input: impl Read, pid: u32) -> Result<Capture, String> {
         column(b"msBetweenPresents")?,
     );
 
+    let stamp = headers.iter().position(|name| {
+        name.eq_ignore_ascii_case(b"QPCTime") || name.eq_ignore_ascii_case(b"TimeInSeconds")
+    });
+    let mut last_time = BTreeMap::<Vec<u8>, f64>::new();
+    let mut invalid = std::collections::BTreeSet::new();
     let mut chains = BTreeMap::<Vec<u8>, Vec<f64>>::new();
     for row in reader.byte_records() {
         let row = row.map_err(|err| err.to_string())?;
@@ -48,18 +66,35 @@ pub fn read_capture(input: impl Read, pid: u32) -> Result<Capture, String> {
         if row_pid != Some(pid) || row[chain_col].is_empty() {
             continue;
         }
+        if let Some(i) = stamp {
+            let time = String::from_utf8_lossy(&row[i])
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite());
+            if !time.is_some_and(|v| {
+                last_time
+                    .insert(row[chain_col].to_vec(), v)
+                    .is_none_or(|last| last < v)
+            }) {
+                invalid.insert(row[chain_col].to_vec());
+            }
+        }
         let Ok(ms) = String::from_utf8_lossy(&row[time_col]).parse::<f64>() else {
+            invalid.insert(row[chain_col].to_vec());
             continue;
         };
         if ms.is_finite() && ms > 0.0 {
             chains.entry(row[chain_col].to_vec()).or_default().push(ms);
+        } else if ms != 0.0 {
+            invalid.insert(row[chain_col].to_vec());
         }
     }
     let swap_chains = chains.len();
-    let frames_ms = chains
-        .into_values()
-        .max_by_key(Vec::len)
-        .filter(|frames| frames.len() >= 2)
+    let mut streams: Vec<_> = chains.into_iter().collect();
+    streams.sort_by_key(|(_, frames)| frames.len());
+    let (id, frames_ms) = streams
+        .pop()
+        .filter(|(_, frames)| frames.len() >= 2)
         .ok_or("Недостаточно кадров выбранного процесса. Запустите запись во время игры.")?;
     let total: f64 = frames_ms.iter().sum();
     let mut ordered = frames_ms.clone();
@@ -72,6 +107,19 @@ pub fn read_capture(input: impl Read, pid: u32) -> Result<Capture, String> {
     };
     let slow = ordered.iter().take_while(|&&ms| ms >= 50.0);
     Ok(Capture {
+        p99_ms: ordered[ordered.len() / 100],
+        severe_per_minute: 60_000.0 * ordered.iter().take_while(|&&ms| ms >= 100.0).count() as f64
+            / total,
+        quality_warning: if invalid.contains(&id) {
+            Some("Повреждены интервалы или порядок временных меток.".into())
+        } else if streams
+            .last()
+            .is_some_and(|(_, other)| other.len() * 10 >= frames_ms.len() * 9)
+        {
+            Some("Две сопоставимые цепочки кадров. Основная цепочка неоднозначна.".into())
+        } else {
+            None
+        },
         average_fps: 1000.0 * frames_ms.len() as f64 / total,
         low_1_fps: low_fps(100),
         low_01_fps: low_fps(1000),
@@ -109,6 +157,7 @@ mod tests {
         let input = "ProcessID,SwapChainAddress,msBetweenPresents\n8,main,950\n8,main,50\n";
         let result = read_capture(input.as_bytes(), 8).unwrap();
         assert_eq!(result.duration_seconds(), 1.0);
+        assert!(result.validate_run(60).is_err());
         assert_eq!(result.slow_frames_per_minute(), 120.0);
     }
 
@@ -135,5 +184,25 @@ mod tests {
             .unwrap_err()
             .contains("Недостаточно")
         );
+    }
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+    #[test]
+    fn backward_clock_and_ambiguous_chain_are_flagged() {
+        for input in [
+            "1,a,12,99\n1,a,13,98\n",
+            "1,a,12,1\n1,b,12,2\n1,b,12,3\n1,a,12,4\n",
+        ] {
+            let csv = format!("ProcessID,SwapChainAddress,msBetweenPresents,QPCTime\n{input}");
+            assert!(
+                read_capture(csv.as_bytes(), 1)
+                    .unwrap()
+                    .quality_warning
+                    .is_some()
+            );
+        }
     }
 }
