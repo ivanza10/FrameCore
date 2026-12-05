@@ -192,6 +192,7 @@ enum Page {
     Games,
     Booster,
     System,
+    Maintenance,
 }
 
 enum Event {
@@ -308,6 +309,9 @@ struct App {
     memory_before: Option<memory_check::Snapshot>,
     memory_after: Option<memory_check::Snapshot>,
     memory_pending: bool,
+    maintenance: crate::maintenance::Panel,
+    windows_tuning: crate::windows_tuning::Panel,
+    game_profile_target: Option<PathBuf>,
     memory_error: Option<String>,
     own_trim: Option<memory_check::OwnTrim>,
     baseline: Option<Baseline>,
@@ -383,6 +387,9 @@ impl App {
             memory_before: None,
             memory_after: None,
             memory_pending: false,
+            maintenance: crate::maintenance::Panel::default(),
+            windows_tuning: crate::windows_tuning::Panel::default(),
+            game_profile_target: None,
             memory_error: None,
             own_trim: None,
             baseline: None,
@@ -566,7 +573,7 @@ impl App {
             .boost_status
             .as_ref()
             .ok_or("Дождитесь статуса Booster.")?;
-        if status.auto_trim && status.can_trim {
+        if status.auto_trim && (status.can_trim || status.helper_ready) {
             return Err("Перед серией отключите автоочистку во вкладке «Ускорение». Серия сама управляет очисткой по сценарию прогона.".into());
         }
         if profile.requires_framecore() {
@@ -619,6 +626,20 @@ impl App {
                     .background
                     .as_ref()
                     .is_ok_and(|background| background.adaptive_enabled),
+                game_runtime: status.runtime.as_ref().map_or_else(
+                    |_| serde_json::Value::Null,
+                    |runtime| {
+                        let rule = runtime
+                            .overrides
+                            .iter()
+                            .find(|rule| rule.executable == executable);
+                        let policy = rule.and_then(|rule| rule.policy).unwrap_or(runtime.policy);
+                        let genre = rule
+                            .and_then(|rule| rule.genre)
+                            .unwrap_or_else(|| crate::genres::detect(executable));
+                        serde_json::json!({ "policy": policy, "genre": genre })
+                    },
+                ),
                 background_paths: status
                     .background
                     .as_ref()
@@ -1600,6 +1621,29 @@ impl App {
                 ui.separator();
                 ui.add_space(5.0);
                 if let Some(status) = &self.boost_status {
+                    if let Ok(runtime) = &status.runtime {
+                        if runtime.awake {
+                            ui.label("Сон ПК и отключение экрана приостановлены");
+                        }
+                        if runtime.priority_changed {
+                            ui.label("Приоритет игры повышен");
+                        }
+                        if runtime.unrestricted_speed {
+                            ui.label("Ограничение скорости процесса игры снято");
+                        }
+                        if runtime.shooter_pointer {
+                            ui.label("Ускорение указателя Windows отключено для шутера");
+                        }
+                        if runtime.cpu_sets {
+                            ui.label("Применён выбранный набор ядер CPU");
+                        }
+                        if runtime.laptop_performance {
+                            ui.label("Ноутбук: режим максимальной производительности");
+                        }
+                        if let Some(error) = &runtime.notice {
+                            ui.colored_label(ui.visuals().warn_fg_color, error);
+                        }
+                    }
                     if status.power_active {
                         ui.label("Схема питания: высокая производительность");
                     }
@@ -1628,6 +1672,9 @@ impl App {
                     {
                         show_standby_result(ui, trim);
                     }
+                    if let Some(wait) = status.memory_wait {
+                        ui.weak(wait);
+                    }
                     if status.running
                         && let Ok(apps) = &status.closing
                         && !apps.closed.is_empty()
@@ -1644,8 +1691,16 @@ impl App {
                             "Ждём запуска распознанной игры."
                         });
                     }
-                    if status.auto_trim && !status.can_trim {
-                        ui.weak("Для очистки кэша RAM нужны права администратора. Остальные меры работают с обычными правами, если Windows разрешает доступ.");
+                    if status.auto_trim && !(status.can_trim || status.helper_ready) {
+                        if status.helper_pending {
+                            ui.weak("Ожидаем ответ на запрос прав Windows.");
+                        } else if ui.button("Разрешить автоочистку RAM").clicked()
+                        {
+                            let _ = self.booster.input.send(Command::MemoryHelper(true));
+                        }
+                        if let Some(notice) = &status.helper_notice {
+                            ui.weak(notice);
+                        }
                     }
                     if !running && let Some(report) = &status.last_session {
                         ui.collapsing(
@@ -1825,6 +1880,7 @@ impl App {
                 ui.weak("Ручной режим можно выключить кнопкой. Он также завершится через час или после закрытия последней игры, если FrameCore видел запущенные игры при включении.");
             },
         );
+        self.game_runtime_options(ui);
         self.background_apps(ui);
         design::row(
             ui,
@@ -1849,16 +1905,164 @@ impl App {
                     let _ = self.booster.input.send(Command::AutoTrim(enabled));
                 }
                 ui.weak("По сигналу Windows, пока игра на переднем плане. Не чаще одного раза за сеанс и только с правами администратора.");
+                if !status.can_trim {
+                    let mut request_at_startup = status.request_helper_at_startup;
+                    if ui
+                        .checkbox(
+                            &mut request_at_startup,
+                            "Запрашивать права для автоочистки при запуске FrameCore",
+                        )
+                        .changed()
+                    {
+                        let _ = self
+                            .booster
+                            .input
+                            .send(Command::RequestHelperAtStartup(request_at_startup));
+                    }
+                    let connected = status.helper_ready || status.helper_pending;
+                    if ui
+                        .button(if connected {
+                            "Отключить помощник RAM"
+                        } else {
+                            "Разрешить автоочистку в этом запуске FrameCore"
+                        })
+                        .clicked()
+                    {
+                        let _ = self.booster.input.send(Command::MemoryHelper(!connected));
+                    }
+                    if status.helper_ready {
+                        ui.weak("Повышенный помощник подключён до выхода из FrameCore.");
+                    } else if status.helper_pending {
+                        ui.weak("Ожидаем ответ на запрос прав Windows.");
+                    }
+                    if let Some(notice) = &status.helper_notice {
+                        ui.weak(notice);
+                    }
+                }
                 match &status.memory_result {
                     Some(Ok(trim)) => show_standby_result(ui, trim),
                     Some(Err(error)) => {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
-                    None if enabled && status.can_trim => {
+                    None if enabled && (status.can_trim || status.helper_ready) => {
                         ui.weak("Очистка ещё не выполнялась в этом сеансе.");
                     }
                     None => {}
                 }
+            },
+        );
+    }
+
+    fn game_runtime_options(&mut self, ui: &mut Ui) {
+        use crate::game_runtime::{GameOverride, Policy, Priority};
+        use crate::genres::{self, Genre};
+        use crate::processor_sets::{self, Cores};
+        let Some(status) = &self.boost_status else {
+            return;
+        };
+        design::row(
+            ui,
+            "Настройки процесса игры",
+            "",
+            false,
+            |ui| {
+                let runtime = match &status.runtime {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        ui.colored_label(ui.visuals().warn_fg_color, error);
+                        return;
+                    }
+                };
+                ui.add_enabled_ui(self.started.is_none(), |ui| {
+                let mut target = self.game_profile_target.clone();
+                egui::ComboBox::from_id_salt("runtime-game-profile").selected_text(
+                    target.as_ref().and_then(|path| self.games.iter().find(|game| game.confirmed_executable() == Some(path.as_path()))).map_or_else(|| target.as_ref().and_then(|path| path.file_stem()).and_then(|name| name.to_str()).unwrap_or("Все игры"), |game| &game.name),
+                ).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut target, None, "Все игры");
+                    for game in &self.games {
+                        if let Some(path) = game.confirmed_executable()
+                            && ui.selectable_label(target.as_deref() == Some(path), &game.name).clicked()
+                        {
+                            target = Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+                        }
+                    }
+                });
+                self.game_profile_target = target.clone();
+                if let Some(path) = self.game_profile_target.as_ref() {
+                    self.windows_tuning.show_game_gpu(ui, path, !status.running);
+                }
+                let mut game_rule = target.map(|path| {
+                    runtime.overrides.iter().find(|rule| rule.executable == path).cloned().unwrap_or(GameOverride { executable: path, ..GameOverride::default() })
+                });
+                let saved_rule = game_rule.clone();
+                if let Some(rule) = &mut game_rule {
+                    let automatic = genres::detect(&rule.executable);
+                    egui::ComboBox::from_id_salt("runtime-game-genre").selected_text(
+                        rule.genre.map(Genre::label).unwrap_or(automatic.label())
+                    ).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut rule.genre, None, format!("Авто: {}", automatic.label()));
+                        for genre in Genre::ALL {
+                            ui.selectable_value(&mut rule.genre, Some(genre), genre.label());
+                        }
+                    });
+                }
+                let initial_policy = game_rule.as_ref().and_then(|rule| rule.policy).unwrap_or(runtime.policy);
+                let mut policy = initial_policy;
+                ui.checkbox(&mut policy.keep_awake, "Не усыплять ПК и экран во время игры");
+                ui.checkbox(&mut policy.unrestricted_speed, "Снимать ограничение скорости процесса игры");
+                ui.add_enabled(
+                    crate::power_options::laptop(),
+                    egui::Checkbox::new(&mut policy.laptop_performance, "Максимальная производительность ноутбука от сети"),
+                ).on_disabled_hover_text("Применяется на ноутбуках с батареей.");
+                ui.label("Приоритет игрового процесса");
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut policy.priority, Priority::Unchanged, "Текущий");
+                    ui.selectable_value(&mut policy.priority, Priority::AboveNormal, "Выше обычного");
+                    ui.selectable_value(&mut policy.priority, Priority::High, "Высокий");
+                });
+                ui.weak("Применяется к распознанной игре на переднем плане. Высокий приоритет включается отдельно.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut policy.cores, Cores::All, "Ядра по выбору Windows");
+                    for (cores, label) in [(Cores::VCache, "Ядра с 3D V-Cache"), (Cores::Performance, "Производительные ядра")] {
+                        let supported = processor_sets::ids(cores).is_some();
+                        if ui.add_enabled(supported, egui::Button::selectable(policy.cores == cores, label))
+                            .on_disabled_hover_text("Оборудование не поддерживает эту настройку.")
+                            .clicked()
+                        {
+                            policy.cores = cores;
+                        }
+                    }
+                });
+                ui.checkbox(&mut policy.competitive_priority, "Высокий приоритет для соревновательных жанров");
+                ui.checkbox(&mut policy.shooter_pointer, "Отключать ускорение указателя для шутеров")
+                    .on_hover_text("Игры с Raw Input могут игнорировать ускорение указателя Windows.");
+                ui.checkbox(&mut policy.world_ram_only, "Автоочистка RAM только для открытого мира и RPG");
+                ui.horizontal_wrapped(|ui| {
+                    for (preset, name) in [(Policy::RECOMMENDED, "Рекомендуемый"), (Policy::COMPETITIVE, "Соревновательный"), (Policy::LAPTOP, "Ноутбук")] {
+                        if ui.add_enabled(preset != Policy::LAPTOP || crate::power_options::laptop(), egui::Button::selectable(policy == preset, name)).clicked() {
+                            policy = preset;
+                        }
+                    }
+                    if ![Policy::RECOMMENDED, Policy::COMPETITIVE, Policy::LAPTOP].contains(&policy) {
+                        ui.weak("Настроено вручную");
+                    }
+                });
+                if let Some(rule) = game_rule.as_mut() {
+                    if policy != initial_policy {
+                        rule.policy = Some(policy);
+                    }
+                    if rule.policy.is_some() && ui.button("Вернуть общий профиль для этой игры").clicked() {
+                        rule.policy = None;
+                    }
+                }
+                if let Some(rule) = game_rule {
+                    if Some(&rule) != saved_rule.as_ref() {
+                        let _ = self.booster.input.send(boost_session::Command::SetGameOverride(rule));
+                    }
+                } else if policy != runtime.policy {
+                    let _ = self.booster.input.send(boost_session::Command::SetGameRuntime(policy));
+                }
+            });
             },
         );
     }
@@ -2474,6 +2678,55 @@ impl App {
             ui.add_space(10.0);
             design::row(
                 ui,
+                "Готовность к требовательным играм",
+                "",
+                false,
+                |ui| {
+                    ui.label(format!(
+                        "Оперативная память · {} ГиБ",
+                        hardware::gib(usage.ram_total)
+                    ));
+                    if let Some(gpu) = gpu {
+                        let memory = gpu.vram_total.map_or_else(
+                            || "нет данных".into(),
+                            |value| format!("{} ГиБ", hardware::gib(value)),
+                        );
+                        ui.label(format!("Видеопамять · {} · {memory}", gpu.name));
+                    }
+                    for (mount, kind) in &hw.storage_types {
+                        ui.label(format!(
+                            "{} · {}",
+                            mount.display(),
+                            if matches!(kind, sysinfo::DiskKind::Unknown(_)) {
+                                "тип не подтверждён".into()
+                            } else {
+                                kind.to_string()
+                            }
+                        ));
+                    }
+                    let setting = |value| match value {
+                        Some(true) => "включено в настройках",
+                        Some(false) => "отключено в настройках",
+                        None => "состояние не подтверждено",
+                    };
+                    ui.label(format!(
+                        "Аппаратное планирование GPU · {}",
+                        setting(hw.hags_configured)
+                    ));
+                    ui.label(format!(
+                        "Игровой режим Windows · {}",
+                        setting(hw.windows_game_mode)
+                    ));
+                    ui.label(format!(
+                        "Целостность памяти Windows · {}",
+                        setting(hw.memory_integrity)
+                    ));
+                    ui.weak("Снимок отражает оборудование и сохранённые настройки Windows. Плавность в конкретной игре измеряется отдельно.");
+                },
+            );
+
+            design::row(
+                ui,
                 "Оборудование",
                 "CPU, RAM и GPU",
                 false,
@@ -2754,11 +3007,12 @@ impl eframe::App for App {
         self.backdrop.paint(ui);
         design::navigation(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let tab_width = (ui.available_width() - 12.0) / 3.0;
+            let tab_width = (ui.available_width() - 18.0) / 4.0;
             for (page, title) in [
                 (Page::Booster, "Ускорение"),
                 (Page::Games, "Игры и FPS"),
                 (Page::System, "Система"),
+                (Page::Maintenance, "Обслуживание"),
             ] {
                 if design::tab(ui, title, page == self.page, tab_width).clicked() {
                     self.page = page;
@@ -2803,6 +3057,15 @@ impl eframe::App for App {
                                 Page::Games => self.games(ui),
                                 Page::Booster => self.booster(ui),
                                 Page::System => self.system(ui),
+                                Page::Maintenance => {
+                                    let idle = self.started.is_none()
+                                        && matches!(&self.sessions, Some((_, Ok(games))) if games.is_empty())
+                                        && self.boost_status.as_ref().is_some_and(|status| !status.running);
+                                    let can_trim = self.boost_status.as_ref().is_some_and(|status| status.can_trim);
+                                    self.maintenance.show(ui, idle, can_trim);
+                                    ui.collapsing("Сравнить доступную память", |ui| self.memory_check(ui));
+                                    ui.collapsing("Игровые настройки Windows", |ui| self.windows_tuning.show(ui, idle));
+                                }
                             }
                         },
                     );

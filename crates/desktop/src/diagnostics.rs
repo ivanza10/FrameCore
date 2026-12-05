@@ -83,6 +83,7 @@ fn counter(handle: PDH_HCOUNTER) -> Option<f64> {
 
 #[derive(Serialize)]
 pub(crate) struct Memory {
+    pub total_physical_bytes: u64,
     pub available_bytes: u64,
     pub commit_bytes: u64,
     pub commit_limit_bytes: u64,
@@ -100,6 +101,7 @@ pub(crate) fn memory() -> Option<Memory> {
     }
     let bytes = |pages: usize| (pages as u64).saturating_mul(value.PageSize as u64);
     Some(Memory {
+        total_physical_bytes: bytes(value.PhysicalTotal),
         available_bytes: bytes(value.PhysicalAvailable),
         commit_bytes: bytes(value.CommitTotal),
         commit_limit_bytes: bytes(value.CommitLimit),

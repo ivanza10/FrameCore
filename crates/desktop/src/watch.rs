@@ -54,7 +54,7 @@ pub struct Session {
     pub name: String,
     pub pid: u32,
     pub executable: PathBuf,
-    started: u64,
+    pub(crate) started: u64,
 }
 
 pub type State = (usize, Result<Vec<Session>, String>);

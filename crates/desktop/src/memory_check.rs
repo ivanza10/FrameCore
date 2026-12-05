@@ -11,6 +11,7 @@ use windows_sys::Win32::System::{
         QueryMemoryResourceNotification,
     },
     ProcessStatus::{K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+    SystemInformation::{GetSystemInfo, SYSTEM_INFO},
     Threading::GetCurrentProcess,
 };
 use windows_sys::Win32::{
@@ -103,6 +104,52 @@ pub struct StandbyTrim {
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtSetSystemInformation(class: u32, buffer: *mut std::ffi::c_void, length: u32) -> i32;
+    fn NtQuerySystemInformation(
+        class: u32,
+        buffer: *mut std::ffi::c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
+const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;
+
+#[repr(C)]
+#[derive(Default)]
+struct SystemMemoryLists {
+    other_page_counts: [usize; 5],
+    standby_pages_by_priority: [usize; 8],
+    repurposed_pages_by_priority: [usize; 8],
+    modified_page_file_pages: usize,
+}
+
+pub fn low_priority_standby_bytes() -> Option<u64> {
+    let mut lists = SystemMemoryLists::default();
+    let size = size_of::<SystemMemoryLists>() as u32;
+    let mut returned = 0;
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_MEMORY_LIST_INFORMATION,
+            (&mut lists as *mut SystemMemoryLists).cast(),
+            size,
+            &mut returned,
+        )
+    };
+    if status < 0 || returned != size {
+        return None;
+    }
+    let mut info = SYSTEM_INFO::default();
+    unsafe { GetSystemInfo(&mut info) };
+    (info.dwPageSize != 0).then(|| {
+        (lists.standby_pages_by_priority[0] as u64).saturating_mul(u64::from(info.dwPageSize))
+    })
+}
+
+pub fn standby_eligible() -> Option<bool> {
+    let (standby, memory) = low_priority_standby_bytes().zip(memory())?;
+    const MIB: u64 = 1_048_576;
+    let minimum = (memory.total_physical_bytes / 128).clamp(64 * MIB, 256 * MIB);
+    Some(standby >= minimum)
 }
 
 struct ThreadImpersonation;
@@ -173,7 +220,6 @@ pub fn trim_low_priority_standby() -> Result<StandbyTrim, String> {
     let _impersonation = ThreadImpersonation::with_memory_privilege()?;
     let available_before_bytes = memory().map(|snapshot| snapshot.available_bytes);
     let before_qpc = crate::diagnostics::qpc().ok();
-    const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;
     const PURGE_LOW_PRIORITY_STANDBY: u32 = 5;
     let mut command = PURGE_LOW_PRIORITY_STANDBY;
     let status = unsafe {
@@ -194,6 +240,23 @@ pub fn trim_low_priority_standby() -> Result<StandbyTrim, String> {
         before_qpc,
         after_qpc: crate::diagnostics::qpc().ok(),
         available_after_bytes: memory().map(|snapshot| snapshot.available_bytes),
+    })
+}
+
+pub fn trim_with_elevation() -> Result<StandbyTrim, String> {
+    let before = memory().map(|value| value.available_bytes);
+    crate::elevation::request(crate::elevation::Action::Trim).map_err(|error| {
+        if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_CANCELLED as i32) {
+            "Запрос прав отменён. FrameCore продолжает работать с обычными правами.".into()
+        } else {
+            format!("Повышенный помощник не смог очистить кэш RAM: {error}")
+        }
+    })?;
+    Ok(StandbyTrim {
+        available_before_bytes: before,
+        available_after_bytes: memory().map(|value| value.available_bytes),
+        before_qpc: None,
+        after_qpc: None,
     })
 }
 

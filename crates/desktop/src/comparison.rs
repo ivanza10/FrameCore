@@ -128,6 +128,8 @@ pub struct FrameCoreActions {
     pub pause_windows_search: bool,
     #[serde(default)]
     pub adaptive_background: bool,
+    #[serde(default)]
+    pub game_runtime: serde_json::Value,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -454,6 +456,7 @@ mod tests {
                         closing_apps: Vec::new(),
                         pause_windows_search: false,
                         adaptive_background: false,
+                        game_runtime: serde_json::Value::Null,
                     }),
                     lowered_at_start: 0,
                     trim_available_bytes: None,
@@ -486,6 +489,7 @@ mod tests {
                     closing_apps: Vec::new(),
                     pause_windows_search: false,
                     adaptive_background: false,
+                    game_runtime: serde_json::Value::Null,
                 })
                 .is_err()
         );

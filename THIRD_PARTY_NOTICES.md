@@ -38,3 +38,8 @@ Chrome, Яндекс Браузер, Edge, Firefox и Brave упомянуты �
 В 0.6.19 готовый профиль использует те же системные интерфейсы и проверяет привилегию текущего процесса для очистки RAM. Состав сторонних компонентов остался прежним.
 
 В 0.6.20 автоматический контроль фоновой нагрузки читает счётчики времени процесса Win32 GetProcessTimes. Состав сторонних компонентов остался прежним. [GetProcessTimes](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes)
+
+
+## LeanFPS
+
+В 0.7.0 таблица жанров по имени EXE подготовлена по данным [Jamailar/LeanFPS](https://github.com/Jamailar/leanfps/tree/55f2f5703e4540d42f082ebdd0925d45cf7aa2ff) под MIT. Текст лицензии сохранён в `crates/desktop/data/LEANFPS-LICENSE.txt` и приложен к Windows-архиву. MemClean, Mem Reduct, BleachBit и WinUtil использованы как источники для изучения подходов. Их исполняемые файлы в поставку не входят.

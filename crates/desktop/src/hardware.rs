@@ -1,6 +1,6 @@
 use serde::Deserialize;
-use std::{mem::size_of, ptr, thread};
-use sysinfo::{Disks, Gpus, System};
+use std::{mem::size_of, path::PathBuf, ptr, thread};
+use sysinfo::{DiskKind, Disks, Gpus, System};
 use windows_sys::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
     EnumDisplayDevicesW, EnumDisplaySettingsW,
@@ -15,6 +15,10 @@ pub struct Hardware {
     pub drivers: Vec<Driver>,
     pub displays: Vec<String>,
     pub disks: Vec<String>,
+    pub storage_types: Vec<(PathBuf, DiskKind)>,
+    pub memory_integrity: Option<bool>,
+    pub hags_configured: Option<bool>,
+    pub windows_game_mode: Option<bool>,
     pub wmi_available: bool,
 }
 
@@ -58,6 +62,16 @@ impl Scanner {
         let mut system = System::new().map_err(|err| err.to_string())?;
         system.refresh_cpu_all();
         let wmi = WMIConnection::new().ok();
+        let disks = Disks::new_with_refreshed_list().ok();
+        let storage_types = disks
+            .as_ref()
+            .map(|disks| {
+                disks
+                    .iter()
+                    .map(|disk| (disk.mount_point().to_path_buf(), disk.kind()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let hardware = Hardware {
             os: System::long_os_version().unwrap_or_else(|_| "Windows".into()),
             cpu: system
@@ -85,7 +99,7 @@ impl Scanner {
                 })
                 .unwrap_or_default(),
             displays: displays(),
-            disks: Disks::new_with_refreshed_list()
+            disks: disks
                 .map(|disks| {
                     disks
                         .iter()
@@ -100,6 +114,11 @@ impl Scanner {
                         .collect()
                 })
                 .unwrap_or_default(),
+            storage_types,
+            memory_integrity: winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity")
+                .and_then(|key| key.get_value::<u32, _>("Enabled")).ok().map(|value| value != 0),
+            hags_configured: crate::windows_tuning::hags_configured(),
+            windows_game_mode: crate::windows_tuning::game_mode_configured(),
             wmi_available: wmi.is_some(),
         };
         let gpus = Gpus::new_with_refreshed_list().ok();

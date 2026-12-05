@@ -21,7 +21,7 @@ use windows_sys::{
     core::GUID,
 };
 
-const HIGH_PERFORMANCE: u128 = 0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c;
+pub(crate) const HIGH_PERFORMANCE: u128 = 0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c;
 const STATE_VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -254,7 +254,7 @@ fn guid_to_u128(guid: GUID) -> u128 {
         | u128::from(u64::from_be_bytes(guid.data4))
 }
 
-fn active_scheme() -> io::Result<u128> {
+pub(crate) fn active_scheme() -> io::Result<u128> {
     let mut scheme = ptr::null_mut();
     // PowerGetActiveScheme allocates the GUID using the local allocator.
     let status = unsafe { PowerGetActiveScheme(ptr::null_mut(), &mut scheme) };
@@ -271,7 +271,7 @@ fn active_scheme() -> io::Result<u128> {
     Ok(guid_to_u128(guid))
 }
 
-fn set_scheme(scheme: u128) -> io::Result<()> {
+pub(crate) fn set_scheme(scheme: u128) -> io::Result<()> {
     // The GUID refers to an existing scheme. This call does not create or edit a scheme.
     let status = unsafe { PowerSetActiveScheme(ptr::null_mut(), &GUID::from_u128(scheme)) };
     if status == 0 {

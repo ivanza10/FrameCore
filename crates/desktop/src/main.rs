@@ -20,18 +20,32 @@ mod comparison;
 mod design;
 #[cfg(windows)]
 mod diagnostics;
+#[cfg(windows)]
+mod elevation;
 #[cfg(any(windows, test))]
 mod game_folders;
 #[cfg(windows)]
+mod game_runtime;
+#[cfg(any(windows, test))]
+mod genres;
+#[cfg(windows)]
 mod hardware;
 #[cfg(windows)]
+mod maintenance;
+#[cfg(windows)]
 mod memory_check;
+#[cfg(windows)]
+mod power_options;
 #[cfg(any(windows, test))]
 mod power_trial;
 #[cfg(windows)]
 mod priority;
 #[cfg(any(windows, test))]
 mod priority_policy;
+#[cfg(windows)]
+mod processor_sets;
+#[cfg(windows)]
+mod ram_helper;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
@@ -40,9 +54,17 @@ mod update;
 mod update_version;
 #[cfg(windows)]
 mod watch;
+#[cfg(windows)]
+mod windows_tuning;
 
 #[cfg(windows)]
 fn main() -> eframe::Result {
+    if let Some(result) = ram_helper::try_run() {
+        std::process::exit(result);
+    }
+    if let Some(action) = elevation::Action::from_arguments() {
+        std::process::exit(action.execute() as i32);
+    }
     app::run()
 }
 
