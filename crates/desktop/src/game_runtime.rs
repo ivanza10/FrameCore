@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_INVALID_PARAMETER, HANDLE},
+    Foundation::{ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0},
     System::{
         Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
         Threading::{
@@ -21,8 +21,8 @@ use windows_sys::Win32::{
             HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
             PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
             PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SET_INFORMATION, ProcessPowerThrottling, SetPriorityClass,
-            SetProcessInformation,
+            PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, ProcessPowerThrottling, SetPriorityClass,
+            SetProcessInformation, WaitForSingleObject,
         },
     },
     UI::WindowsAndMessaging::{SPI_GETMOUSE, SPI_SETMOUSE, SPIF_SENDCHANGE, SystemParametersInfoW},
@@ -103,13 +103,30 @@ pub struct Status {
 }
 
 impl Status {
+    pub fn actions(&self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.awake, "Сон ПК и отключение экрана приостановлены"),
+            (self.priority_changed, "Приоритет игры повышен"),
+            (
+                self.unrestricted_speed,
+                "Ограничение скорости процесса игры снято",
+            ),
+            (
+                self.shooter_pointer,
+                "Ускорение указателя Windows отключено для шутера",
+            ),
+            (self.cpu_sets, "Применён выбранный набор ядер CPU"),
+            (
+                self.laptop_performance,
+                "Ноутбук: режим максимальной производительности",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(applied, title)| applied.then_some(title))
+    }
+
     pub fn changed(&self) -> bool {
-        self.awake
-            || self.priority_changed
-            || self.unrestricted_speed
-            || self.cpu_sets
-            || self.laptop_performance
-            || self.shooter_pointer
+        self.actions().next().is_some()
     }
 }
 
@@ -215,7 +232,8 @@ impl Runtime {
         let result = self.switch(game);
         self.status.recovery_pending = (self.change.is_some()
             || self.overlay_original.is_some()
-            || self.pointer_original.is_some())
+            || self.pointer_original.is_some()
+            || self.status.awake)
             && self.game.is_none();
         if let Err(error) = result {
             self.status.notice = Some(error.to_string());
@@ -340,7 +358,7 @@ impl Runtime {
                 {
                     return Ok(());
                 }
-                let handle = open(game.pid)?;
+                let handle = open(game.pid, PROCESS_SET_INFORMATION)?;
                 let process = handle.as_raw_handle();
                 let (image, started) = watch::identity_from_handle(process, &mut vec![0; 32_768])?;
                 if image != game.executable
@@ -434,14 +452,8 @@ impl Drop for Runtime {
     }
 }
 
-fn open(pid: u32) -> io::Result<OwnedHandle> {
-    let handle = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
-            0,
-            pid,
-        )
-    };
+fn open(pid: u32, access: u32) -> io::Result<OwnedHandle> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | access, 0, pid) };
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }
@@ -449,59 +461,128 @@ fn open(pid: u32) -> io::Result<OwnedHandle> {
 }
 
 fn restore(change: &mut Change) -> io::Result<()> {
-    let clear = |change: &mut Change| {
-        change.priority = None;
-        change.speed = None;
-        change.cpu_sets = None;
-        Ok(())
-    };
-    let handle = match open(change.pid) {
+    if change.priority.is_none() && change.speed.is_none() && change.cpu_sets.is_none() {
+        return Ok(());
+    }
+    let handle = match open(change.pid, PROCESS_SYNCHRONIZE) {
         Ok(handle) => handle,
         Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
-            return clear(change);
+            change.clear();
+            return Ok(());
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            // Access errors can occur while a protected game exits. A successful
+            // snapshot may confirm the PID is gone, but a failed snapshot proves nothing.
+            if watch::process_entries()
+                .is_ok_and(|processes| !processes.iter().any(|entry| entry.pid == change.pid))
+            {
+                change.clear();
+                return Ok(());
+            }
+            return Err(io::Error::other(format!(
+                "Не удалось проверить сохранённый PID {}: {error}",
+                change.pid
+            )));
+        }
     };
     let process = handle.as_raw_handle();
-    let (image, started) = watch::identity_from_handle(process, &mut vec![0; 32_768])?;
-    if started != change.started || image != change.image {
-        return clear(change);
+    let exited = || unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0;
+    if exited() {
+        change.clear();
+        return Ok(());
     }
+    let result = restore_live(change, process);
+    if exited() {
+        // Win32 can return ERROR_GEN_FAILURE while the image disappears on exit.
+        // Process settings vanish with that instance, so no restore is left to do.
+        change.clear();
+        return Ok(());
+    }
+    result
+}
+
+impl Change {
+    fn clear(&mut self) {
+        self.priority = None;
+        self.speed = None;
+        self.cpu_sets = None;
+    }
+}
+
+fn restore_live(change: &mut Change, process: HANDLE) -> io::Result<()> {
+    let (created, _) = watch::process_cpu_time(process)?;
+    if created != change.started {
+        change.clear();
+        return Ok(());
+    }
+    let (image, _) = watch::identity_from_handle(process, &mut vec![0; 32_768])?;
+    if image != change.image {
+        change.clear();
+        return Ok(());
+    }
+    let (pid, started) = (change.pid, change.started);
     let mut errors = crate::recovery::Errors::default();
     errors.attempt("Возврат приоритета", || {
-        if let Some((original, applied)) = change.priority
-            && get_priority(process)? == applied
-        {
-            set_priority(process, original)?;
-            verify(get_priority(process)? == original)?;
-        }
-        change.priority = None;
-        Ok(())
+        restore_setting(
+            pid,
+            started,
+            process,
+            &mut change.priority,
+            get_priority,
+            set_priority,
+        )
     });
     errors.attempt(
         "Возврат ограничения скорости",
         || {
-            if let Some((original, applied)) = change.speed
-                && get_speed(process)? == applied
-            {
-                set_speed(process, original)?;
-                verify(get_speed(process)? == original)?;
-            }
-            change.speed = None;
-            Ok(())
+            restore_setting(
+                pid,
+                started,
+                process,
+                &mut change.speed,
+                get_speed,
+                set_speed,
+            )
         },
     );
     errors.attempt("Возврат набора ядер", || {
-        if let Some(ids) = &change.cpu_sets
-            && processor_sets::get(process)? == *ids
-        {
-            processor_sets::set(process, &[])?;
-            verify(processor_sets::get(process)?.is_empty())?;
+        if let Some(ids) = &change.cpu_sets {
+            let mut transition = Some((Vec::new(), ids.clone()));
+            restore_setting(
+                pid,
+                started,
+                process,
+                &mut transition,
+                processor_sets::get,
+                |handle, ids| processor_sets::set(handle, &ids),
+            )?;
+            change.cpu_sets = None;
         }
-        change.cpu_sets = None;
         Ok(())
     });
     errors.finish()
+}
+
+fn restore_setting<T: PartialEq + Clone>(
+    pid: u32,
+    started: u64,
+    readable: HANDLE,
+    transition: &mut Option<(T, T)>,
+    read: impl Fn(HANDLE) -> io::Result<T>,
+    write: impl Fn(HANDLE, T) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some((original, applied)) = transition
+        && read(readable)? == *applied
+    {
+        let handle = open(pid, PROCESS_SET_INFORMATION)?;
+        let writable = handle.as_raw_handle();
+        if watch::process_cpu_time(writable)?.0 == started && read(writable)? == *applied {
+            write(writable, original.clone())?;
+            verify(read(writable)? == *original)?;
+        }
+    }
+    *transition = None;
+    Ok(())
 }
 
 fn verify(confirmed: bool) -> io::Result<()> {
@@ -601,4 +682,51 @@ fn set_pointer(mut values: [i32; 3]) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{env, os::windows::process::CommandExt, process::Command};
+
+    #[test]
+    fn exited_game_retires_legacy_recovery_record() -> io::Result<()> {
+        let shell = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+        let mut child = Command::new(&shell)
+            .args(["/d", "/c", "exit"])
+            .creation_flags(0x0800_0000)
+            .spawn()?;
+        let pid = child.id();
+        child.wait()?;
+        let mut change: Change = serde_json::from_value(serde_json::json!({
+            "pid": pid,
+            "image": shell,
+            "started": 1,
+            "priority": [NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS],
+            "speed": [{"control": 0, "state": 0}, {"control": SPEED, "state": 0}]
+        }))?;
+        restore(&mut change)?;
+        assert!(change.priority.is_none() && change.speed.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reused_pid_preserves_live_process_settings() -> io::Result<()> {
+        let pid = std::process::id();
+        let process = open(pid, PROCESS_SYNCHRONIZE)?;
+        let before = get_priority(process.as_raw_handle())?;
+        let (created, _) = watch::process_cpu_time(process.as_raw_handle())?;
+        let mut change = Change {
+            pid,
+            started: created - 1,
+            image: env::current_exe()?.canonicalize()?,
+            priority: Some((ABOVE_NORMAL_PRIORITY_CLASS, before)),
+            speed: None,
+            cpu_sets: None,
+        };
+        restore(&mut change)?;
+        assert!(change.priority.is_none());
+        assert_eq!(get_priority(process.as_raw_handle())?, before);
+        Ok(())
+    }
 }

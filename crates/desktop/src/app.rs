@@ -334,6 +334,7 @@ struct App {
     external_running: bool,
     exporting: bool,
     restore_open: bool,
+    recovery_requested: Option<u64>,
     restore_result: Option<String>,
     history: Arc<std::sync::Mutex<crate::history::History>>,
     comparison_status: Option<(String, bool)>,
@@ -420,6 +421,7 @@ impl App {
             external_running: false,
             exporting: false,
             restore_open: false,
+            recovery_requested: None,
             restore_result: None,
             history,
             comparison_status: None,
@@ -1568,6 +1570,11 @@ impl App {
             .as_ref()
             .is_some_and(|status| status.running);
         let restore = mode == Some(Mode::RestoreRequired);
+        let attempts = self
+            .boost_status
+            .as_ref()
+            .map_or(0, |status| status.recovery_attempts);
+        let recovering = self.recovery_requested == Some(attempts);
         let accent = ui.visuals().hyperlink_color;
         let muted = ui.visuals().weak_text_color();
         let warning = ui.visuals().warn_fg_color;
@@ -1583,6 +1590,7 @@ impl App {
             Some(Mode::RestoreRequired) => ("Требуется восстановление настроек", warning, true),
             Some(Mode::Unavailable) => ("Booster недоступен", muted, false),
         };
+        let mut retry_clicked = false;
         design::hero(
             ui,
             |ui| {
@@ -1596,8 +1604,10 @@ impl App {
                 });
                 ui.add_space(14.0);
                 let enabled = mode.is_some_and(|mode| mode != Mode::Unavailable);
-                let label = if restore {
-                    "Восстановить настройки"
+                let label = if recovering {
+                    "Проверяем восстановление…"
+                } else if restore {
+                    "Повторить восстановление"
                 } else if comparison_hold {
                     "Открыть тестирование"
                 } else if automatic {
@@ -1610,13 +1620,16 @@ impl App {
                 if design::power(
                     ui,
                     label,
-                    enabled && self.started.is_none() && !(running && !automatic && !recommended),
+                    enabled
+                        && !recovering
+                        && self.started.is_none()
+                        && !(running && !automatic && !recommended),
                     automatic,
                 )
                 .clicked()
                 {
                     if restore {
-                        let _ = self.booster.input.send(Command::Stop);
+                        retry_clicked = true;
                     } else if comparison_hold {
                         self.page = Page::Testing;
                     } else {
@@ -1684,7 +1697,7 @@ impl App {
                     let manual = mode == Some(Mode::ActiveManual) || running && !automatic;
                     if ui
                         .add_enabled(
-                            self.started.is_none() && (manual || enabled && !running),
+                            self.started.is_none() && (manual || enabled && !running && !restore),
                             egui::Button::new(if manual {
                                 "Остановить ручной сеанс"
                             } else {
@@ -1705,6 +1718,18 @@ impl App {
                 design::section_title(ui, "Состояние сеанса");
                 ui.add_space(5.0);
                 design::status(ui, text, color, filled);
+                if self.recovery_requested.is_some() {
+                    if recovering {
+                        ui.weak("Проверяем, какие изменения ещё действуют.");
+                    } else if restore {
+                        ui.colored_label(
+                            warning,
+                            "Часть изменений ещё ожидает восстановления. Причина указана ниже.",
+                        );
+                    } else if !running {
+                        ui.label("Все временные изменения, ожидавшие восстановления, обработаны.");
+                    }
+                }
                 if let Some((_, Ok(games))) = &self.sessions {
                     for game in games {
                         ui.label(&game.name);
@@ -1720,23 +1745,8 @@ impl App {
                 ui.add_space(5.0);
                 if let Some(status) = &self.boost_status {
                     if let Ok(runtime) = &status.runtime {
-                        if runtime.awake {
-                            ui.label("Сон ПК и отключение экрана приостановлены");
-                        }
-                        if runtime.priority_changed {
-                            ui.label("Приоритет игры повышен");
-                        }
-                        if runtime.unrestricted_speed {
-                            ui.label("Ограничение скорости процесса игры снято");
-                        }
-                        if runtime.shooter_pointer {
-                            ui.label("Ускорение указателя Windows отключено для шутера");
-                        }
-                        if runtime.cpu_sets {
-                            ui.label("Применён выбранный набор ядер CPU");
-                        }
-                        if runtime.laptop_performance {
-                            ui.label("Ноутбук: режим максимальной производительности");
+                        for action in runtime.actions() {
+                            ui.label(action);
                         }
                         if let Some(error) = &runtime.notice {
                             ui.colored_label(ui.visuals().warn_fg_color, error);
@@ -1810,6 +1820,9 @@ impl App {
                                     report.seconds / 60,
                                     report.seconds % 60
                                 ));
+                                for action in &report.runtime_actions {
+                                    ui.label(*action);
+                                }
                                 if report.power {
                                     ui.label(
                                         "Временно применялась схема высокой производительности.",
@@ -1855,7 +1868,8 @@ impl App {
                                 if report.search_stopped {
                                     ui.label("Индексация Windows Search приостанавливалась.");
                                 }
-                                if report.cpu_processes == 0
+                                if report.runtime_actions.is_empty()
+                                    && report.cpu_processes == 0
                                     && !report.power
                                     && !report.standby
                                     && report.closed_apps.is_empty()
@@ -1869,6 +1883,9 @@ impl App {
                 }
             },
         );
+        if retry_clicked {
+            self.retry_recovery();
+        }
         let notice = self
             .boost_status
             .as_ref()
@@ -1948,7 +1965,7 @@ impl App {
             ui.label("Сеанс: приоритеты, сон и экран, питание, фоновые задачи и указатель. Постоянные изменения: питание и парковка ядер, настройки игр Windows, GPU, HAGS и MPO. Для системных параметров Windows запросит права.");
             if ui.button("Вернуть настройки игрового сеанса").clicked()
             {
-                let _ = self.booster.input.send(Command::Stop);
+                self.retry_recovery();
                 self.restore_open = false;
             }
             if ui
@@ -1967,6 +1984,24 @@ impl App {
         }
         if let Some(result) = &self.restore_result {
             ui.label(result);
+        }
+    }
+
+    fn retry_recovery(&mut self) {
+        let attempts = self
+            .boost_status
+            .as_ref()
+            .map_or(0, |status| status.recovery_attempts);
+        if self
+            .booster
+            .input
+            .send(boost_session::Command::RetryRecovery)
+            .is_ok()
+        {
+            self.recovery_requested = Some(attempts);
+        } else {
+            self.restore_result =
+                Some("Служба бустера недоступна. Закройте FrameCore и запустите снова.".into());
         }
     }
 

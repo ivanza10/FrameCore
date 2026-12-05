@@ -43,6 +43,7 @@ impl Mode {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Status {
     pub runtime: Result<game_runtime::Status, String>,
+    pub recovery_attempts: u64,
     pub automatic: bool,
     pub recommended: bool,
     pub keep_power_plan: bool,
@@ -76,6 +77,7 @@ pub struct SessionReport {
     pub standby: bool,
     pub closed_apps: Vec<String>,
     pub search_stopped: bool,
+    pub runtime_actions: std::collections::BTreeSet<&'static str>,
     pub adaptive_apps: std::collections::BTreeSet<String>,
 }
 
@@ -105,6 +107,7 @@ pub enum Command {
     RequestHelperAtStartup(bool),
     StartManual,
     Stop,
+    RetryRecovery,
     Exit,
 }
 
@@ -136,6 +139,7 @@ impl Drop for Service {
 use crate::recovery::Run;
 
 struct Session {
+    recovery_attempts: u64,
     runtime: Result<Runtime, String>,
     device: Result<Booster, String>,
     active: Option<Run>,
@@ -223,6 +227,7 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
         last_session: None,
         comparison_hold: false,
         comparison_auto_trim: false,
+        recovery_attempts: 0,
         previous_run: None,
         closing: Apps::open().map_err(|error| error.to_string()),
         search: SearchPause::open().map_err(|error| error.to_string()),
@@ -358,6 +363,10 @@ fn supervise(commands: Receiver<Command>, mut report: impl FnMut(Status)) {
             }
             Ok(Command::EndComparison) => session.end_comparison(),
             Ok(Command::Stop) => session.stop(),
+            Ok(Command::RetryRecovery) => {
+                session.stop();
+                session.recovery_attempts += 1;
+            }
             Err(RecvTimeoutError::Timeout) => session.check_active(),
         }
     }
@@ -427,6 +436,9 @@ impl Session {
             || runtime.as_ref().is_ok_and(|status| status.recovery_pending);
         if let Some((_, report)) = &mut self.session_report {
             report.search_stopped |= service_stopped;
+            if let Ok(runtime) = &runtime {
+                report.runtime_actions.extend(runtime.actions());
+            }
             if self.closing_started
                 && let Ok(status) = &closing
             {
@@ -448,6 +460,7 @@ impl Session {
                 .map(|(text, error)| (text.to_owned(), error)),
         };
         Status {
+            recovery_attempts: self.recovery_attempts,
             runtime,
             automatic: self.automatic,
             recommended: self.recommended,

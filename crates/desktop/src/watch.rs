@@ -306,6 +306,10 @@ pub fn process_cpu_time(process: HANDLE) -> io::Result<(u64, u64)> {
     Ok((ticks(created), ticks(kernel).saturating_add(ticks(user))))
 }
 
+pub fn executable_matches(pid: u32, path: &Path) -> bool {
+    process_identity(pid, &mut vec![0; 32_768]).is_some_and(|(image, _)| image == path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,8 +346,4 @@ mod tests {
         assert!(!running(&[target])?.iter().any(|session| session.pid == pid));
         Ok(())
     }
-}
-
-pub fn executable_matches(pid: u32, path: &Path) -> bool {
-    process_identity(pid, &mut vec![0; 32_768]).is_some_and(|(image, _)| image == path)
 }
