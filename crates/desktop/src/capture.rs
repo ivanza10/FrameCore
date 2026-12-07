@@ -68,10 +68,13 @@ pub fn run(
     let mut diagnostic = tempfile::tempfile_in(&captures).map_err(|err| err.to_string())?;
     let output = diagnostic.try_clone().map_err(|err| err.to_string())?;
     let errors = diagnostic.try_clone().map_err(|err| err.to_string())?;
-    let mut command = Command::new(&presentmon);
-    if collect_diagnostics {
-        command.arg("--qpc_time");
+    // Initialize system counters before starting the timed trace.
+    let mut recorder = collect_diagnostics.then(|| diagnostics::Recorder::new(pid));
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Запись отменена до запуска PresentMon.".into());
     }
+    let mut command = Command::new(&presentmon);
+    command.arg("--qpc_time");
     let mut child = command
         .args(["--process_id", &pid.to_string(), "--v1_metrics"])
         .arg("--output_file")
@@ -92,7 +95,6 @@ pub fn run(
         .spawn()
         .map_err(|err| format!("Не удалось запустить PresentMon: {err}"))?;
     let mut deadline = Instant::now() + Duration::from_secs(seconds + 20);
-    let mut recorder = collect_diagnostics.then(|| diagnostics::Recorder::new(pid));
     let interval = Duration::from_secs(1);
     let mut next_sample = Instant::now() + interval;
     let trim_at = Instant::now() + Duration::from_secs(5);

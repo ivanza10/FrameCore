@@ -83,6 +83,23 @@ fn system(path: &Path) -> io::Result<Value> {
         &source,
         &["schema_version", "game_pid", "qpc_ticks_per_second"],
     );
+    let plan = |key: &str| -> Value {
+        match source.get(key).and_then(Value::as_str) {
+            Some(
+                name @ ("Razer Cortex Power Plan"
+                | "Balanced"
+                | "High performance"
+                | "Power saver"
+                | "Сбалансированная"
+                | "Высокая производительность"
+                | "Экономия энергии"),
+            ) => json!(name),
+            Some(_) => json!("Другая схема"),
+            None => Value::Null,
+        }
+    };
+    result["power_plan_at_start"] = plan("power_plan_at_start");
+    result["power_plan_at_end"] = plan("power_plan_at_end");
     let samples = source["samples"]
         .as_array()
         .ok_or_else(|| io::Error::other("JSON без системных выборок"))?;
@@ -192,8 +209,14 @@ pub fn save(dir: &Path, series: &Series, scene: &str) -> io::Result<PathBuf> {
         let settings=run.framecore.as_ref().map(|a|json!({"power_active":a.power_active,"adaptive_background":a.adaptive_background,"game_runtime":a.game_runtime,"sync_profile":a.sync_profile,"efficiency":a.efficiency,"memory_priority":a.memory_priority,"close_allowed_count":a.closing_apps.len(),"pause_windows_search":a.pause_windows_search}));
         runs.push(json!({"file":base,"profile":profile,"settings":settings,"events":run.events,"lowered_at_start":run.lowered_at_start,"average_fps":metrics.average_fps,"p99_ms":metrics.p99_ms,"low_1":metrics.low_1_fps,"low_01":metrics.low_01_fps,"frames_50_per_min":metrics.slow_frames_per_minute(),"frames_100_per_min":metrics.severe_per_minute}));
         report += &format!(
-            "{} · {} · {:.1} FPS · 1% low {:.1} · p99 {:.2} мс\n",
-            base, profile, metrics.average_fps, run.low_fps, metrics.p99_ms
+            "{} · {} · {:.1} FPS · 1% low {:.1} · p99 {:.2} мс · ≥50 мс/мин {:.1} · ≥100 мс/мин {:.1}\n",
+            base,
+            profile,
+            metrics.average_fps,
+            run.low_fps,
+            metrics.p99_ms,
+            metrics.slow_frames_per_minute(),
+            metrics.severe_per_minute
         );
     }
     if let Some(verdict) = series.paired() {
@@ -246,7 +269,7 @@ mod tests {
             format!("Application,ProcessID,SwapChainAddress,msBetweenPresents\n{capture}"),
         )
         .unwrap();
-        fs::write(path.with_extension("system.json"),r#"{"game_pid":45,"samples":[{"memory_pages_read_per_second":12,"processes":[{"executable_name":"PRIVATE_NAME"}],"gpu_adapters":[{"name":"PRIVATE_NAME"}]}]}"#).unwrap();
+        fs::write(path.with_extension("system.json"),r#"{"game_pid":45,"power_plan_at_start":"PRIVATE_NAME","power_plan_at_end":"High performance","samples":[{"memory_pages_read_per_second":12,"processes":[{"executable_name":"PRIVATE_NAME"}],"gpu_adapters":[{"name":"PRIVATE_NAME"}]}]}"#).unwrap();
         let conditions = Conditions {
             executable: "/PRIVATE_NAME/game.exe".into(),
             presentmon: "/PRIVATE_NAME/pm.exe".into(),
@@ -297,6 +320,11 @@ mod tests {
                 .read_to_string(&mut data)
                 .unwrap();
             assert!(!data.contains("PRIVATE_NAME"));
+            if name == "run-01.system.json" {
+                let report: Value = serde_json::from_str(&data).unwrap();
+                assert_eq!(report["power_plan_at_start"], "Другая схема");
+                assert_eq!(report["power_plan_at_end"], "High performance");
+            }
             if name == "series.json" {
                 assert!(data.contains("Прогон остановлен"));
             }

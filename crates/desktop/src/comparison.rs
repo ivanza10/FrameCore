@@ -53,8 +53,10 @@ impl Profile {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Windows | Self::BaselineOff => "Windows без буста",
-            Self::BaselineOn | Self::FrameCore | Self::QuickFrameCore => "FrameCore",
+            Self::Windows => "Windows без буста",
+            Self::BaselineOff => "FrameCore выключен",
+            Self::BaselineOn => "FrameCore включён",
+            Self::FrameCore | Self::QuickFrameCore => "FrameCore",
             Self::Cortex => "Razer Cortex",
             Self::LeanFps | Self::QuickLeanFps => "LeanFPS",
             Self::MemoryBaseline => "Без буста и очистки",
@@ -119,6 +121,14 @@ pub struct ActionSample {
     pub closed: usize,
     pub search_paused: bool,
     pub trim_completed: bool,
+    #[serde(default)]
+    pub efficient_processes: usize,
+    #[serde(default)]
+    pub low_memory_priority_processes: usize,
+    #[serde(default)]
+    pub process_settings_error: bool,
+    #[serde(default)]
+    pub ram_status: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -219,7 +229,7 @@ impl Series {
         if profiles.len() != 2 {
             return None;
         }
-        let mut differences: Vec<f64> = self
+        let pairs: Vec<(f64, f64)> = self
             .runs
             .as_chunks::<2>()
             .0
@@ -227,18 +237,25 @@ impl Series {
             .filter_map(|pair| {
                 let a = pair.iter().find(|r| r.profile == profiles[0])?;
                 let b = pair.iter().find(|r| r.profile == profiles[1])?;
-                Some(b.low_fps - a.low_fps)
+                Some((b.low_fps - a.low_fps, b.slow_per_minute - a.slow_per_minute))
             })
             .collect();
-        if differences.is_empty() {
+        if pairs.is_empty() {
             return None;
         }
-        differences.sort_by(f64::total_cmp);
-        let n = differences.len();
-        let delta = f64::midpoint(differences[(n - 1) / 2], differences[n / 2]);
-        let range = differences[n - 1] - differences[0];
-        let verdict = if n < 3 {
+        let mut lows: Vec<_> = pairs.iter().map(|pair| pair.0).collect();
+        let mut slow: Vec<_> = pairs.iter().map(|pair| pair.1).collect();
+        lows.sort_by(f64::total_cmp);
+        slow.sort_by(f64::total_cmp);
+        let n = pairs.len();
+        let median = |values: &[f64]| f64::midpoint(values[(n - 1) / 2], values[n / 2]);
+        let delta = median(&lows);
+        let slow_delta = median(&slow);
+        let range = lows[n - 1] - lows[0];
+        let verdict = if n < Profile::MIN_ROUNDS {
             "Предварительный результат"
+        } else if delta * slow_delta > 0.0 {
+            "1% low и длинные кадры изменились в разные стороны по плавности"
         } else if delta.abs() <= range {
             "Разница не подтверждена"
         } else if delta > 0.0 {
@@ -247,7 +264,7 @@ impl Series {
             profiles[0].label()
         };
         Some(format!(
-            "{verdict} · разница 1% low (второй режим минус первый) {delta:+.1} FPS · размах {range:.1} FPS · пар {n}"
+            "{verdict} · Δ 1% low {delta:+.1} FPS · Δ кадров ≥ 50 мс/мин {slow_delta:+.1} · размах 1% low {range:.1} FPS · пар {n}. Разности: второй режим минус первый."
         ))
     }
 
@@ -401,6 +418,52 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framecore_pairs_alternate_and_report_conflicting_metrics() {
+        let conditions = Conditions {
+            executable: "game.exe".into(),
+            presentmon: "presentmon.exe".into(),
+            seconds: 60,
+            diagnostics: false,
+            version: "0.8.2".into(),
+        };
+        let mut journal = Journal::default();
+        for (index, profile) in [
+            Profile::BaselineOff,
+            Profile::BaselineOn,
+            Profile::BaselineOn,
+            Profile::BaselineOff,
+            Profile::BaselineOff,
+            Profile::BaselineOn,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let on = profile == Profile::BaselineOn;
+            journal
+                .add(
+                    "match".into(),
+                    conditions.clone(),
+                    Run {
+                        profile,
+                        events: vec![],
+                        csv: format!("{index}.csv").into(),
+                        average_fps: 90.0,
+                        low_fps: if on { 60.0 } else { 50.0 },
+                        slow_per_minute: if on { 5.0 } else { 1.0 },
+                        available_memory_bytes: None,
+                        framecore: None,
+                        lowered_at_start: 0,
+                        trim_available_bytes: None,
+                    },
+                )
+                .unwrap();
+        }
+        let series = journal.get("match").unwrap();
+        assert_eq!(series.rounds(), 3);
+        assert!(series.paired().unwrap().contains("по плавности"));
+    }
 
     #[test]
     fn quick_pair_reports_after_two_runs_and_alternates_order() {

@@ -521,7 +521,7 @@ impl BackgroundPriority {
         }
         if self.adaptive_enabled && game_in_front == Some(foreground) {
             if let Err(error) =
-                self.refresh_adaptive(&processes, shell, games, &mut buffer, foreground)
+                self.refresh_adaptive(&processes, shell, games, &mut buffer, foreground, &focused)
             {
                 self.reset_adaptive();
                 self.error = Some(format!("Автоматический контроль фона: {error}"));
@@ -540,6 +540,7 @@ impl BackgroundPriority {
         games: &[PathBuf],
         buffer: &mut [u16],
         game: u32,
+        focused: &BTreeSet<u32>,
     ) -> io::Result<()> {
         let now = Instant::now();
         let elapsed = match self.adaptive_tick {
@@ -554,13 +555,16 @@ impl BackgroundPriority {
         }
         self.adaptive_tick = Some((now, game));
         let windows = watch::visible_window_processes()?;
-        self.restore_where(|change| change.adaptive && windows.contains(&change.pid));
+        self.restore_where(|change| {
+            change.adaptive && (windows.contains(&change.pid) || focused.contains(&change.pid))
+        });
         let previous = std::mem::take(&mut self.cpu_samples);
         let mut quiet = Vec::new();
         let mut candidates = Vec::new();
         for entry in processes.values() {
             if entry.pid == game
                 || entry.pid == shell
+                || focused.contains(&entry.pid)
                 || protected_close_name(&entry.filename)
                 || windows.contains(&entry.pid)
                 || self
