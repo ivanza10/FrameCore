@@ -47,11 +47,11 @@ pub fn visuals(dark: bool) -> Visuals {
             Visuals::dark(),
             Color32::from_rgb(235, 243, 249),
             Color32::from_rgb(168, 188, 203),
-            Color32::from_rgb(16, 23, 31),
-            Color32::from_rgb(25, 38, 49),
-            Color32::from_rgb(18, 30, 40),
-            Color32::from_rgb(36, 55, 69),
-            Color32::from_rgb(52, 72, 86),
+            Color32::from_rgb(12, 20, 38),
+            Color32::from_rgb(20, 34, 64),
+            Color32::from_rgb(14, 27, 54),
+            Color32::from_rgb(34, 53, 91),
+            Color32::from_rgb(55, 76, 116),
             ACCENT,
         )
     } else {
@@ -116,6 +116,7 @@ impl Backdrop {
         if let Some((_, _, mesh)) = &self.cached {
             ui.painter().add(Shape::Mesh(mesh.clone()));
         }
+        paint_orbits(ui);
     }
 }
 
@@ -125,15 +126,15 @@ fn background_mesh(rect: Rect, dark: bool) -> Mesh {
     const ROWS: u32 = 18;
     let (base, top, glow) = if dark {
         (
-            Color32::from_rgb(15, 22, 30),
-            Color32::from_rgb(25, 43, 56),
-            Color32::from_rgb(36, 78, 93),
+            Color32::from_rgb(10, 20, 57),
+            Color32::from_rgb(20, 43, 122),
+            Color32::from_rgb(77, 157, 204),
         )
     } else {
         (
-            Color32::from_rgb(229, 239, 247),
-            Color32::from_rgb(240, 249, 253),
-            Color32::from_rgb(176, 222, 237),
+            Color32::from_rgb(225, 236, 255),
+            Color32::from_rgb(240, 247, 255),
+            Color32::from_rgb(165, 207, 252),
         )
     };
     let mut mesh = Mesh::default();
@@ -143,9 +144,9 @@ fn background_mesh(rect: Rect, dark: bool) -> Mesh {
             let x = column as f32 / COLUMNS as f32;
             let position = rect.min + vec2(rect.width() * x, rect.height() * y);
             let upper = (1.0 - y).powi(2);
-            let dx = (x - 0.78) * 1.65;
-            let dy = (y + 0.12) * 2.15;
-            let light = (-(dx * dx + dy * dy)).exp() * upper * 0.55;
+            let dx = (x - 0.90) * 1.45;
+            let dy = (y - 0.02) * 2.0;
+            let light = (-(dx * dx + dy * dy)).exp() * upper * 0.78;
             mesh.colored_vertex(position, mix(mix(base, top, upper), glow, light));
             if row > 0 && column > 0 {
                 let current = row * (COLUMNS + 1) + column;
@@ -156,6 +157,33 @@ fn background_mesh(rect: Rect, dark: bool) -> Mesh {
         }
     }
     mesh
+}
+
+fn paint_orbits(ui: &Ui) {
+    let rect = ui.max_rect();
+    let painter = ui.painter();
+    let line = Color32::from_rgba_unmultiplied(190, 218, 255, 38);
+    for (offset, scale) in [(0.0, 1.0), (44.0, 0.82)] {
+        let points = (0..=64)
+            .map(|index| {
+                let t = index as f32 / 64.0;
+                let x = rect.left() + rect.width() * t;
+                let y =
+                    rect.bottom() - rect.height() * (0.16 + 0.83 * t * scale) + offset * (1.0 - t);
+                pos2(x, y)
+            })
+            .collect::<Vec<_>>();
+        painter.add(Shape::line(points, Stroke::new(1.0, line)));
+    }
+    let points = (0..=64)
+        .map(|index| {
+            let t = index as f32 / 64.0;
+            let x = rect.left() + rect.width() * (0.34 + t * 0.66);
+            let y = rect.bottom() - rect.height() * (0.02 + t * 0.98);
+            pos2(x, y)
+        })
+        .collect::<Vec<_>>();
+    painter.add(Shape::line(points, Stroke::new(1.0, line)));
 }
 
 fn mix(first: Color32, second: Color32, amount: f32) -> Color32 {
@@ -192,26 +220,20 @@ pub fn navigation(ui: &mut Ui, buttons: impl FnOnce(&mut Ui)) {
 }
 
 pub fn hero(ui: &mut Ui, controls: impl FnOnce(&mut Ui), details: impl FnOnce(&mut Ui)) {
-    sheet(ui, |ui| {
-        if ui.available_width() >= 625.0 {
-            let width = ui.available_width() * 0.53;
-            ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(
-                    vec2(width, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_min_width(width);
-                        controls(ui);
-                    },
-                );
-                ui.add_space(10.0);
-                ui.vertical(|ui| hero_details(ui, details));
-            });
-        } else {
-            controls(ui);
-            ui.add_space(13.0);
-            hero_details(ui, details);
-        }
+    ui.add_space(22.0);
+    ui.vertical_centered(|ui| {
+        ui.set_max_width(ui.available_width());
+        ui.add_space(8.0);
+        controls(ui);
+        ui.add_space(28.0);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width().min(640.0), 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_width(ui.available_width());
+                hero_details(ui, details);
+            },
+        );
     });
 }
 

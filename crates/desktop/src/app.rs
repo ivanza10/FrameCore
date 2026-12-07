@@ -1510,7 +1510,10 @@ impl App {
         design::hero(
             ui,
             |ui| {
-                design::title(ui, "Игровое ускорение", true);
+                design::title(ui, "Game Boost", true);
+                ui.add_space(5.0);
+                design::status(ui, text, color, filled);
+                ui.add_space(6.0);
                 ui.weak(if comparison_hold {
                     "Автоускорение временно приостановлено на время сравнения."
                 } else if automatic {
@@ -1631,9 +1634,25 @@ impl App {
                 }
             },
             |ui| {
-                design::section_title(ui, "Состояние сеанса");
+                design::section_title(
+                    ui,
+                    if self
+                        .boost_status
+                        .as_ref()
+                        .is_some_and(|status| status.last_session.is_some() && !status.running)
+                    {
+                        "Последняя сессия"
+                    } else {
+                        "Состояние сеанса"
+                    },
+                );
                 ui.add_space(5.0);
-                design::status(ui, text, color, filled);
+                if let Some(status) = &self.boost_status
+                    && !status.running
+                    && let Some(report) = &status.last_session
+                {
+                    ui.label(RichText::new(&report.game).strong().size(17.0));
+                }
                 if self.recovery_requested.is_some() {
                     if recovering {
                         ui.weak("Проверяем, какие изменения ещё действуют.");

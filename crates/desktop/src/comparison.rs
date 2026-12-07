@@ -426,7 +426,7 @@ mod tests {
             presentmon: "presentmon.exe".into(),
             seconds: 60,
             diagnostics: false,
-            version: "0.8.2".into(),
+            version: "0.8.3".into(),
         };
         let mut journal = Journal::default();
         for (index, profile) in [
